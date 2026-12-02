@@ -76,8 +76,14 @@ no git mutations or published comments, no recursive `review-and-plan` invocatio
   simplifications preserve behavior and protect useful safeguards/coverage.
 - Produce one final report, without stopping to await approval between passes:
   - Snapshot: PR/base/head, local-change scope, drift if any.
-  - Summary and correctness findings **C1, C2, ...** with severity, file/lines,
-    evidence, impact, and suggested fix.
+  - Summary (incl. scope and what it deliberately doesn't cover) and correctness
+    findings **C1, C2, ...** with severity, file/lines, evidence, impact, and
+    suggested fix. Concrete design defects from code-review's design-and-judgment
+    step are C findings.
+  - Review points **H1, H2, ...**: genuine judgment calls for a human, with options
+    and a recommendation.
+  - Verification (run vs left to CI vs unverified), pattern changes, risk/blast
+    radius, and overlaps with in-flight work, per code-review's output format.
   - Worthwhile optional simplifications **S1, S2, ...** with location, reduction,
     why safe (traced callers/contracts), and focused validation.
   - Test gaps, checks actually run vs suggested, and merge recommendation based
@@ -170,9 +176,13 @@ response format, tests, and delivery planning. Apply only these workflow overrid
 - Also recheck recorded content hashes. If the snapshot changed, identify stale
   findings and request a targeted re-review in the same pane before planning from
   obsolete code; don't launch a duplicate pane.
-- Preserve **C/S IDs** throughout verification and response mapping. For S findings,
+- Preserve **C/S/H IDs** throughout verification and response mapping. H points go
+  under **Decisions needed** with the reviewer's and your recommendation. For S findings,
   trace contracts/callers to confirm behavior is preserved; uncertain reductions
   need investigation, not a deletion recommendation.
+- Check CI (`gh pr checks`, read-only) and fold failures into **Required fixes**
+  as **CI1, CI2, ...** with the failing log excerpt and cause; wait for approval
+  like any other fix.
 - Split the plan into **Required fixes** and **Recommended simplifications**.
   Reconcile overlaps without simplifying away correctness fixes or safeguards.
 - If both passes are clean, say so rather than manufacture edits. The reviewer

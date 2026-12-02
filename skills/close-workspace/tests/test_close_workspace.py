@@ -1,0 +1,227 @@
+"""close-workspace contract tests: real temp git repos, fake herdr/gh; no live panes."""
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/close-workspace.sh"
+
+FAKE = """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+name = Path(sys.argv[0]).name
+with open(os.environ['CALL_LOG'], 'a') as f:
+    f.write(json.dumps([name, *args]) + '\\n')
+cfg = json.loads(Path(os.environ['FAKE_CFG']).read_text())
+if name == 'herdr':
+    if args[:2] == ['workspace', 'get']:
+        print(json.dumps(cfg['workspace']))
+    elif args[:2] == ['pane', 'list']:
+        print(json.dumps({'result': {'panes': cfg['panes']}}))
+    else:
+        print('{}')
+elif name == 'gh':
+    if args[:2] == ['pr', 'list']:
+        print(json.dumps(cfg['prs']))
+    elif args[:2] == ['pr', 'checks']:
+        checks = cfg['checks']
+        print(json.dumps(checks))
+        sys.exit(8 if any(c['bucket'] != 'pass' for c in checks) else 0)
+    elif args[:2] == ['api', 'graphql']:
+        print(cfg['unresolved'])
+"""
+
+
+def git(cwd, *args):
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+class CloseWorkspaceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="close-workspace-tests-")
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.bin = root / "bin"
+        self.bin.mkdir()
+        for name in ("herdr", "gh"):
+            path = self.bin / name
+            path.write_text(FAKE)
+            path.chmod(0o755)
+        self.log = root / "calls.jsonl"
+        self.cfg_path = root / "cfg.json"
+
+        # origin (bare) <- repo (main checkout) + linked worktree on a feature branch
+        self.origin = root / "origin.git"
+        git(root, "init", "-q", "--bare", "-b", "main", str(self.origin))
+        self.repo = root / "repo"
+        git(root, "clone", "-q", str(self.origin), str(self.repo))
+        for k, v in (("user.email", "t@example.com"), ("user.name", "t")):
+            git(self.repo, "config", k, v)
+        (self.repo / ".gitignore").write_text(".venv/\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "init")
+        git(self.repo, "push", "-q", "origin", "main")
+        self.branch = f"tester/cw-{os.getpid()}-{id(self)}"
+        self.wt = root / "wt"
+        git(self.repo, "worktree", "add", "-q", "-b", self.branch, str(self.wt))
+        (self.wt / "f.txt").write_text("change\n")
+        git(self.wt, "add", ".")
+        git(self.wt, "commit", "-qm", "feat")
+        git(self.wt, "push", "-q", "origin", self.branch)
+        (self.wt / ".venv").mkdir()  # ignored files must not block removal
+        (self.wt / ".venv" / "x").write_text("x")
+        self.head = git(self.wt, "rev-parse", "HEAD")
+
+        self.tmpdir = Path("/tmp") / self.branch.replace("/", "-")
+        self.tmpdir.mkdir(exist_ok=True)
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.tmpdir)]))
+
+        self.cfg = {
+            "workspace": {
+                "result": {
+                    "workspace": {
+                        "workspace_id": "w9",
+                        "label": "TST-1 thing",
+                        "worktree": {
+                            "checkout_path": str(self.wt),
+                            "is_linked_worktree": True,
+                            "repo_root": str(self.repo),
+                        },
+                    }
+                }
+            },
+            "panes": [
+                {"pane_id": "w9:p1", "agent": "pi", "agent_status": "working"},
+                {"pane_id": "w9:p2", "agent": "pi", "agent_status": "idle"},
+            ],
+            "prs": [self.pr("MERGED")],
+            "checks": [{"bucket": "pass"}],
+            "unresolved": 0,
+        }
+        self.env = dict(
+            os.environ,
+            PATH=f"{self.bin}:{os.environ['PATH']}",
+            HERDR_ENV="1",
+            HERDR_WORKSPACE_ID="w9",
+            HERDR_PANE_ID="w9:p1",
+            CALL_LOG=str(self.log),
+            FAKE_CFG=str(self.cfg_path),
+        )
+
+    def pr(self, state, head=None):
+        return {
+            "number": 42,
+            "state": state,
+            "url": "https://github.com/acme/widgets/pull/42",
+            "headRefOid": head or self.head,
+            "mergedAt": None,
+        }
+
+    def run_script(self, *extra):
+        self.cfg_path.write_text(json.dumps(self.cfg))
+        r = subprocess.run(
+            ["bash", str(SCRIPT), *extra],
+            env=self.env, cwd=self.wt, text=True, capture_output=True, check=False,
+        )
+        data = json.loads(r.stdout) if r.stdout.strip() else None
+        return r, data
+
+    def calls(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def assert_untouched(self):
+        self.assertTrue(self.wt.exists())
+        self.assertIn(self.branch, git(self.repo, "branch", "--list", self.branch))
+        self.assertTrue(self.tmpdir.exists())
+        self.assertFalse(any(c[1:3] == ["workspace", "close"] for c in self.calls()))
+
+    def assert_blocked(self, needle):
+        r, data = self.run_script("--execute")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual(data["status"], "blocked")
+        self.assertTrue(any(needle in b for b in data["blockers"]), data["blockers"])
+        self.assert_untouched()
+        return data
+
+    def test_check_only_by_default(self):
+        r, data = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(data["status"], "ready")
+        self.assertEqual(data["blockers"], [])
+        self.assertEqual(data["actions"][-1], "herdr workspace close w9")
+        self.assertIn(f"rm -rf {self.tmpdir}", data["actions"])
+        self.assert_untouched()
+
+    def test_execute_cleans_up_and_closes_workspace_last(self):
+        r, data = self.run_script("--execute")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(data["status"], "closed")
+        self.assertFalse(self.wt.exists())
+        self.assertEqual(git(self.repo, "branch", "--list", self.branch), "")
+        self.assertFalse(self.tmpdir.exists())
+        self.assertEqual(self.calls()[-1], ["herdr", "workspace", "close", "w9"])
+
+    def test_dirty_worktree_blocks(self):
+        (self.wt / "new.txt").write_text("wip\n")
+        self.assert_blocked("uncommitted")
+
+    def test_branch_stash_blocks(self):
+        (self.wt / "f.txt").write_text("stashed\n")
+        git(self.wt, "stash", "push", "-qm", "later")
+        self.assert_blocked("stash")
+
+    def test_commit_after_pr_head_blocks(self):
+        (self.wt / "g.txt").write_text("more\n")
+        git(self.wt, "add", ".")
+        git(self.wt, "commit", "-qm", "after merge")
+        self.assert_blocked("not in PR #42")
+
+    def test_open_pr_with_failing_ci_and_threads_blocks(self):
+        self.cfg["prs"] = [self.pr("OPEN")]
+        self.cfg["checks"] = [{"bucket": "fail"}, {"bucket": "pending"}]
+        self.cfg["unresolved"] = 2
+        data = self.assert_blocked("failing CI")
+        joined = " ".join(data["blockers"])
+        self.assertIn("still running", joined)
+        self.assertIn("2 unresolved review thread", joined)
+
+    def test_open_pr_green_and_resolved_is_ready(self):
+        self.cfg["prs"] = [self.pr("MERGED", head="0" * 40), self.pr("OPEN")]
+        r, data = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(data["pr"]["state"], "OPEN")
+
+    def test_no_pr_and_not_on_main_blocks(self):
+        self.cfg["prs"] = []
+        self.assert_blocked("no PR")
+
+    def test_no_pr_but_merged_into_main_is_ready(self):
+        self.cfg["prs"] = []
+        git(self.repo, "merge", "-q", "--ff-only", self.branch)
+        git(self.repo, "push", "-q", "origin", "main")
+        r, data = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(data["status"], "ready")
+
+    def test_busy_agent_in_other_pane_blocks(self):
+        self.cfg["panes"][1]["agent_status"] = "blocked"
+        self.assert_blocked("w9:p2")
+
+    def test_refuses_main_checkout(self):
+        self.cfg["workspace"]["result"]["workspace"]["worktree"]["is_linked_worktree"] = False
+        r, _ = self.run_script("--execute")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("main checkout", r.stderr)
+        self.assert_untouched()
+
+
+if __name__ == "__main__":
+    unittest.main()

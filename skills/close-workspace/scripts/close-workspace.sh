@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# close-workspace — check a herdr worktree workspace for outstanding work; if none,
+# remove the worktree, local branch and /tmp/<branch> dir, then close the workspace.
+#
+# Usage:
+#   close-workspace.sh [--workspace <id>] [--gh-repo <owner/name>] [--execute]
+#
+# Without --execute it only checks and prints the plan (always safe).
+# Prints JSON: workspace, worktree, branch, pr, blockers[], actions[], status.
+# Exit codes: 0 ok (checked or closed), 3 blocked (nothing changed), 1 error.
+set -euo pipefail
+
+die() { echo "close-workspace: $*" >&2; exit 1; }
+
+WS="${HERDR_WORKSPACE_ID:-}" GH_REPO="" EXECUTE=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --workspace) WS="$2"; shift 2 ;;
+    --gh-repo) GH_REPO="$2"; shift 2 ;;
+    --execute) EXECUTE=1; shift ;;
+    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    *) die "unknown arg: $1" ;;
+  esac
+done
+
+for c in herdr git gh jq; do command -v "$c" >/dev/null || die "$c not on PATH"; done
+[ -n "$WS" ] || die "no workspace: pass --workspace or run inside herdr"
+
+BLOCKERS=()
+block() { BLOCKERS+=("$1"); }
+
+# --- resolve workspace -> worktree -> branch ---
+ws_json="$(herdr workspace get "$WS")" || die "herdr workspace get $WS failed"
+LABEL="$(jq -r '.result.workspace.label // ""' <<<"$ws_json")"
+WT="$(jq -r '.result.workspace.worktree.checkout_path // empty' <<<"$ws_json")"
+LINKED="$(jq -r '.result.workspace.worktree.is_linked_worktree // false' <<<"$ws_json")"
+REPO_ROOT="$(jq -r '.result.workspace.worktree.repo_root // empty' <<<"$ws_json")"
+[ -n "$WT" ] || die "workspace $WS has no worktree"
+[ "$LINKED" = true ] || die "workspace $WS is the main checkout ($WT); refusing"
+[ -d "$WT" ] || die "worktree path missing: $WT"
+[ -n "$REPO_ROOT" ] && [ "$REPO_ROOT" != "$WT" ] || die "bad repo root for $WT"
+
+BRANCH="$(git -C "$WT" symbolic-ref --short -q HEAD || true)"
+case "$BRANCH" in main|master) die "worktree is on $BRANCH; refusing" ;; esac
+HEAD_SHA="$(git -C "$WT" rev-parse HEAD)"
+
+# --- local state ---
+dirty="$(git -C "$WT" status --porcelain)"
+if [ -n "$dirty" ]; then
+  block "uncommitted/untracked changes: $(printf '%s\n' "$dirty" | head -5 | tr '\n' ';')"
+fi
+
+if [ -n "$BRANCH" ]; then
+  stashes="$(git -C "$WT" stash list --format=%gs | grep -cF -e "WIP on ${BRANCH}:" -e "On ${BRANCH}:" || true)"
+  [ "$stashes" = 0 ] || block "$stashes stash entr(y/ies) for $BRANCH"
+fi
+
+on_main() {  # HEAD contained in a remote main/master
+  git -C "$WT" for-each-ref --contains HEAD --format='%(refname)' refs/remotes \
+    | grep -qE '^refs/remotes/[^/]+/(main|master)$'
+}
+
+# --- PR state ---
+PR_JSON=null
+if [ -n "$BRANCH" ]; then
+  repo_args=()
+  [ -z "$GH_REPO" ] || repo_args=(--repo "$GH_REPO")
+  prs="$(cd "$WT" && gh pr list ${repo_args[@]+"${repo_args[@]}"} --head "$BRANCH" --state all \
+    --json number,state,url,headRefOid,mergedAt --limit 20)" || die "gh pr list failed"
+  # Prefer an open PR, else the newest.
+  PR_JSON="$(jq -c '(map(select(.state == "OPEN")) + .)[0] // null' <<<"$prs")"
+fi
+
+if [ "$PR_JSON" = null ]; then
+  if [ -z "$BRANCH" ]; then
+    n="$(git -C "$WT" rev-list --count HEAD --not --remotes)"
+    [ "$n" = 0 ] || block "detached HEAD has $n commit(s) not on any remote"
+  elif ! on_main; then
+    block "no PR for $BRANCH and its commits aren't on main"
+  fi
+else
+  pr_num="$(jq -r .number <<<"$PR_JSON")"
+  pr_state="$(jq -r .state <<<"$PR_JSON")"
+  pr_head="$(jq -r .headRefOid <<<"$PR_JSON")"
+  if git -C "$WT" cat-file -e "${pr_head}^{commit}" 2>/dev/null; then
+    n="$(git -C "$WT" rev-list --count HEAD "^$pr_head")"
+    [ "$n" = 0 ] || block "$n local commit(s) not in PR #$pr_num"
+  else
+    block "PR #$pr_num head $pr_head isn't available locally; fetch and re-check"
+  fi
+
+  if [ "$pr_state" = OPEN ]; then
+    # gh pr checks exits non-zero for failing/pending checks; parse output instead.
+    checks="$(cd "$WT" && gh pr checks "$pr_num" ${repo_args[@]+"${repo_args[@]}"} --json bucket 2>/dev/null || true)"
+    if ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$checks"; then
+      block "PR #$pr_num: couldn't read CI checks"
+    else
+      failing="$(jq '[.[] | select(.bucket == "fail" or .bucket == "cancel")] | length' <<<"$checks")"
+      pending="$(jq '[.[] | select(.bucket == "pending")] | length' <<<"$checks")"
+      [ "$failing" = 0 ] || block "PR #$pr_num: $failing failing CI check(s)"
+      [ "$pending" = 0 ] || block "PR #$pr_num: $pending CI check(s) still running"
+    fi
+
+    owner_repo="$(jq -r '.url | capture("github.com/(?<o>[^/]+)/(?<r>[^/]+)/pull") | "\(.o) \(.r)"' <<<"$PR_JSON")"
+    read -r owner name <<<"$owner_repo"
+    unresolved="$(gh api graphql -F owner="$owner" -F name="$name" -F number="$pr_num" -f query='
+      query($owner: String!, $name: String!, $number: Int!) {
+        repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+          reviewThreads(first: 100) { nodes { isResolved } } } } }' \
+      --jq '[.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not)] | length' \
+      2>/dev/null || echo error)"
+    case "$unresolved" in
+      0) ;;
+      error|"") block "PR #$pr_num: couldn't read review threads" ;;
+      *) block "PR #$pr_num: $unresolved unresolved review thread(s)" ;;
+    esac
+  fi
+fi
+
+# --- other agents in the workspace ---
+panes="$(herdr pane list --workspace "$WS")" || die "herdr pane list failed"
+busy="$(jq -r --arg self "${HERDR_PANE_ID:-}" '.result.panes[]
+  | select(.pane_id != $self and (.agent_status == "working" or .agent_status == "blocked"))
+  | "\(.pane_id) (\(.agent // "agent"): \(.agent_status))"' <<<"$panes")"
+while IFS= read -r p; do [ -z "$p" ] || block "agent busy in pane $p"; done <<<"$busy"
+
+# --- planned actions ---
+TMP_DIRS=()
+if [ -n "$BRANCH" ]; then
+  for d in "/tmp/$BRANCH" "/tmp/${BRANCH//\//-}"; do
+    if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
+      case " ${TMP_DIRS[*]-} " in *" $d "*) ;; *) TMP_DIRS+=("$d") ;; esac
+    fi
+  done
+fi
+ACTIONS=("git -C $REPO_ROOT worktree remove $WT")
+[ -z "$BRANCH" ] || ACTIONS+=("git -C $REPO_ROOT branch -D $BRANCH")
+ACTIONS+=("git -C $REPO_ROOT fetch --all --prune --quiet")
+for d in ${TMP_DIRS[@]+"${TMP_DIRS[@]}"}; do ACTIONS+=("rm -rf $d"); done
+ACTIONS+=("herdr workspace close $WS")
+
+to_json() { if [ $# -eq 0 ]; then echo '[]'; else printf '%s\n' "$@" | jq -R . | jq -sc .; fi; }
+report() {
+  jq -n --arg status "$1" --arg ws "$WS" --arg label "$LABEL" --arg wt "$WT" \
+    --arg branch "$BRANCH" --arg head "$HEAD_SHA" --argjson pr "$PR_JSON" \
+    --argjson blockers "$(to_json ${BLOCKERS[@]+"${BLOCKERS[@]}"})" \
+    --argjson actions "$(to_json "${ACTIONS[@]}")" \
+    '{status:$status, workspace_id:$ws, label:$label, worktree:$wt, branch:$branch,
+      head:$head, pr:$pr, blockers:$blockers, actions:$actions}'
+}
+
+if [ "${#BLOCKERS[@]}" -gt 0 ]; then report blocked; exit 3; fi
+if [ "$EXECUTE" = 0 ]; then report ready; exit 0; fi
+
+# --- execute (no --force anywhere; checks above already proved nothing is lost) ---
+cd "$REPO_ROOT"
+git -C "$REPO_ROOT" worktree remove "$WT"
+[ -z "$BRANCH" ] || git -C "$REPO_ROOT" branch -D "$BRANCH" >/dev/null
+git -C "$REPO_ROOT" fetch --all --prune --quiet || echo "close-workspace: fetch --prune failed (ignored)" >&2
+for d in ${TMP_DIRS[@]+"${TMP_DIRS[@]}"}; do rm -rf -- "$d"; done
+# Report before closing: if this is our own workspace, closing ends this process.
+report closed
+herdr workspace close "$WS" >/dev/null

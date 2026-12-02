@@ -202,6 +202,25 @@ bash -n skills/review-and-plan/scripts/start-review.sh
 bash -n skills/review-and-plan/scripts/private-temp-root.sh
 ```
 
+## Close a finished workspace (herdr)
+
+```text
+/skill:close-workspace
+```
+
+Checks the current (or named) herdr worktree workspace for outstanding work:
+uncommitted/untracked changes, branch stashes, local commits not in the PR, an open
+PR with failing/pending CI or unresolved threads, busy agents, unfinished plans, and
+an open Linear ticket. If anything is outstanding it reports and stops. Otherwise it
+removes the worktree (no `--force`), deletes the local branch, prunes remotes,
+removes `/tmp/<branch>`, and closes the workspace last. The script is check-only
+unless passed `--execute`.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s skills/close-workspace/tests -v
+bash -n skills/close-workspace/scripts/close-workspace.sh
+```
+
 ## Notes
 
 - `pi`, `claude`, and `omp` all use native skills discovery via symlinked skills directories.

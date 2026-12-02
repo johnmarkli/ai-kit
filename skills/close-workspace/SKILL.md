@@ -1,0 +1,72 @@
+---
+name: close-workspace
+description: Check a herdr worktree workspace for outstanding work (uncommitted or unpushed changes, stashes, open PR with failing/pending CI or unresolved threads, busy agents, unfinished plans, open ticket) and stop if any; otherwise remove the worktree, local branch and /tmp/<branch> dir, then close the workspace. Use when the user says "close this workspace", "clean up this workspace", "wrap up GET-1234", "we're done here", or asks to close off finished task workspaces. Requires herdr (HERDR_ENV=1).
+---
+
+# Close Workspace
+
+Close a finished task workspace (as created by `start-task-agent`) **only when nothing is
+outstanding**. If anything is, report it and stop: no cleanup, no prompting to force it.
+
+The mechanical checks and cleanup live in `scripts/close-workspace.sh` next to this
+file. Your job is the judgment checks the script can't see, and the report.
+
+## 0. Preconditions
+- `test "${HERDR_ENV:-}" = 1`, else say so and stop.
+- Target: the current workspace (`$HERDR_WORKSPACE_ID`) unless the user names one (ID or
+  label; resolve labels with `herdr workspace list`). Several matches → ask.
+- Only linked-worktree workspaces. The script refuses the main checkout and
+  `main`/`master`; don't work around that.
+
+## 1. Mechanical checks (read-only)
+```bash
+<skill-dir>/scripts/close-workspace.sh --workspace <ws> [--gh-repo <owner/name>]
+```
+Use `--gh-repo IndigoIO/project-indigo` for indigo. Exit 3 = blocked; JSON lists
+`blockers`, the `pr`, and the exact `actions` it would take. It blocks on:
+- uncommitted/untracked changes (ignored files like `.venv/` are fine) or stashes for the branch
+- local commits not in the PR head (or, with no PR, commits not on `main`)
+- open PR with failing/cancelled or still-running CI, or unresolved review threads
+- an agent in another pane of the workspace that's `working` or `blocked`
+
+An open PR with green CI, resolved threads, and nothing local is **not** a blocker:
+the branch lives on the remote.
+
+## 2. Judgment checks (the script can't see these)
+Treat each as a blocker when it applies:
+- **Unfinished conversation:** if running inside the target workspace, scan your own
+  context: unchecked plan/todo items, a review plan awaiting approval, unanswered
+  questions, promised follow-ups not done. From outside, read each agent pane's recent
+  output (`herdr agent read <pane> --source recent-unwrapped --lines 300`) for the same.
+- **Ticket:** if the branch/label names one (e.g. `GET-1234`), fetch it
+  (`linear_get_issue`). Not Done/Canceled while the PR is merged or absent → report as
+  outstanding (work not finished, or ticket needs updating). Don't change ticket state
+  unless asked.
+- **Follow-ups:** deferred items from the review plan or PR "Notes" that have no ticket
+  yet.
+
+## 3. Decide
+- **Anything outstanding:** stop. Report the list (script blockers + judgment items),
+  each with the concrete next step. Change nothing.
+- **Nothing outstanding:** show the `actions` list in one short message, then run:
+```bash
+<skill-dir>/scripts/close-workspace.sh --workspace <ws> [--gh-repo <owner/name>] --execute
+```
+  It re-runs every check, then removes the worktree (no `--force`), deletes the local
+  branch, prunes remotes, removes `/tmp/<branch>` (and `/tmp/<branch-with-dashes>`), and
+  closes the workspace **last**.
+
+## 4. Report
+Give the closed workspace label, branch, PR (number + state), and what was removed.
+- **Closing your own workspace:** the final `herdr workspace close` ends this session,
+  so send the summary *before* running `--execute`, and make `--execute` your last
+  tool call.
+- **On failure** (e.g. `git worktree remove` refuses): report the error and the state
+  left behind. Don't retry with `--force`, `rm -rf` the worktree, or close the
+  workspace by hand.
+
+## Rules
+- Never use `--force`, `git branch -D` outside the script, `herdr workspace close
+  --group`, or manual `rm -rf` of a worktree to get past a blocker.
+- Only close workspaces the user asked to close.
+- No PHI or secrets in the report; refer to IDs.
