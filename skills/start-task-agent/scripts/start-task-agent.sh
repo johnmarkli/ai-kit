@@ -83,7 +83,13 @@ if git -C "$REPO" show-ref --verify --quiet "refs/heads/$BRANCH"; then
   die "branch already exists: $BRANCH (pick another name or open the existing worktree with 'herdr worktree open')"
 fi
 
-printf -v AGENT_CMD 'run-agent --agent %q --profile %q -- "$(cat %q)"' "$AGENT" "$PROFILE" "$PROMPT_FILE"
+# Pass the prompt by reference, never inline: inlined text lands in the agent's argv,
+# where a stray `pkill -f <word>` from any workspace can match and kill the session.
+case "$AGENT" in
+  pi|omp) INITIAL="@$PROMPT_FILE" ;;  # file arg becomes the first message
+  *) INITIAL="Read $PROMPT_FILE and follow it." ;;
+esac
+printf -v AGENT_CMD 'run-agent --agent %q --profile %q -- %q' "$AGENT" "$PROFILE" "$INITIAL"
 
 if [ "$DRY_RUN" = 1 ]; then
   echo "repo:    $REPO"
