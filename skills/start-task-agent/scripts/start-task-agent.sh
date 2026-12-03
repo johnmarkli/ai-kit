@@ -108,11 +108,6 @@ ws_id="$(jq -r '.result.workspace.workspace_id // empty' <<<"$wt_json")"
 wt_path="$(jq -r '.result.worktree.path // empty' <<<"$wt_json")"
 [ -n "$pane_id" ] || die "worktree create returned no pane: $wt_json"
 
-# Ownership marker: close-workspace removes this temp dir only if it names this worktree.
-# shellcheck source=tmp-dir-marker.sh
-source "$(dirname "${BASH_SOURCE[0]}")/tmp-dir-marker.sh"
-[ -z "$wt_path" ] || claim_tmp_dir "/tmp/${BRANCH//\//-}" "$wt_path" || true
-
 # Fresh panes need a moment to reach an interactive shell prompt.
 sleep 2
 herdr pane run "$pane_id" "$AGENT_CMD" >/dev/null

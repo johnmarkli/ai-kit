@@ -91,7 +91,7 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.tmpdir = Path("/tmp") / self.branch.replace("/", "-")
         self.tmpdir.mkdir(exist_ok=True)
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.tmpdir)]))
-        (self.tmpdir / ".workspace").write_text(f"{self.wt}\n")  # start-task-agent marker
+        (self.tmpdir / "prompt.md").write_text("task\n")
 
         self.cfg = {
             "workspace": {
@@ -168,7 +168,7 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.assertEqual(data["status"], "ready")
         self.assertEqual(data["blockers"], [])
         self.assertEqual(data["actions"][-1], "herdr workspace close w9")
-        self.assertIn(f"rm -rf {self.tmpdir}", data["actions"])  # marker matches
+        self.assertFalse(any("rm " in a for a in data["actions"]))
         self.assert_untouched()
 
     def test_execute_cleans_up_and_closes_workspace_last(self):
@@ -177,7 +177,9 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.assertEqual(data["status"], "closed")
         self.assertFalse(self.wt.exists())
         self.assertEqual(git(self.repo, "branch", "--list", self.branch), "")
-        self.assertFalse(self.tmpdir.exists())
+        # Temp dirs may be shared across workspaces: listed, never deleted.
+        self.assertTrue((self.tmpdir / "prompt.md").exists())
+        self.assertTrue(any(str(self.tmpdir) in n and "not deleted" in n for n in data["notes"]))
         self.assertEqual(self.calls()[-1], ["herdr", "workspace", "close", "w9"])
 
     def test_dirty_worktree_blocks(self):
@@ -256,21 +258,6 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("HEAD moved", r.stderr)
         self.assert_untouched()
-
-    def test_tmp_dir_with_marker_for_other_worktree_is_kept(self):
-        (self.tmpdir / ".workspace").write_text("/elsewhere/other-repo/wt\n")
-        (self.tmpdir / "prefly.log").write_text("l")
-        r, data = self.run_script("--execute")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(self.tmpdir.exists())
-        self.assertTrue(any("no .workspace marker" in n for n in data["notes"]))
-
-    def test_tmp_dir_without_marker_is_kept(self):
-        (self.tmpdir / ".workspace").unlink()
-        (self.tmpdir / "prompt.md").write_text(f"Branch `{self.branch}` is checked out\n")
-        r, data = self.run_script("--execute")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(self.tmpdir.exists())
 
     def test_ignored_files_in_generic_build_dir_block(self):
         (self.wt / ".gitignore").write_text(".venv/\nbuild/\n")

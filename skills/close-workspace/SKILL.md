@@ -1,6 +1,6 @@
 ---
 name: close-workspace
-description: Check a herdr worktree workspace for outstanding work (uncommitted or unpushed changes, stashes, open PR with failing/pending CI or unresolved threads, busy agents, unfinished plans, open ticket) and stop if any; otherwise remove the worktree, local branch and /tmp/<branch> dir, then close the workspace. Use when the user says "close this workspace", "clean up this workspace", "wrap up GET-1234", "we're done here", or asks to close off finished task workspaces. Requires herdr (HERDR_ENV=1).
+description: Check a herdr worktree workspace for outstanding work (uncommitted or unpushed changes, stashes, open PR with failing/pending CI or unresolved threads, busy agents, unfinished plans, open ticket) and stop if any; otherwise remove the worktree and local branch, then close the workspace. Use when the user says "close this workspace", "clean up this workspace", "wrap up GET-1234", "we're done here", or asks to close off finished task workspaces. Requires herdr (HERDR_ENV=1).
 ---
 
 # Close Workspace
@@ -62,11 +62,10 @@ Treat each as a blocker when it applies:
   before acting, then
   removes the worktree (no `--force`), deletes the local branch only if the PR isn't
   open, it isn't checked out elsewhere, and it still points at the checked commit,
-  prunes remotes, removes
-  temp dirs (`/tmp/<branch>`, `/tmp/<branch-with-dashes>`) whose `.workspace` marker
-  (written by `start-task-agent`) names this worktree, and closes the workspace
-  **last**. Unmarked temp dirs are kept and listed in `notes`; mention them to the
-  user rather than deleting them yourself.
+  prunes remotes, and closes the workspace **last**. Temp dirs (`/tmp/<branch>`,
+  `/tmp/<branch-with-dashes>`) are never deleted, since they can be shared across
+  workspaces; they're listed in `notes`. Mention them to the user rather than
+  deleting them yourself.
 
 ## 4. Report
 Give the closed workspace label, branch, PR (number + state), and what was removed.

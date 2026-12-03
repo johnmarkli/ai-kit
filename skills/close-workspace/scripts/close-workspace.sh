@@ -169,20 +169,14 @@ busy="$(jq -r --arg self "${HERDR_PANE_ID:-}" '.result.panes[]
 while IFS= read -r p; do [ -z "$p" ] || block "agent busy in pane $p"; done <<<"$busy"
 
 # --- planned actions ---
-# Temp dirs (/tmp/<branch>, /tmp/<branch-with-dashes>) can collide across repos and
-# branches, so only remove one whose .workspace marker (written by start-task-agent)
-# names this worktree. Unmarked dirs are kept and listed.
-own_dir() { [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ]; }
-TMP_DIRS=() NOTES=()
+# Temp dirs (/tmp/<branch>, /tmp/<branch-with-dashes>) can be shared across repos and
+# branches, so they're never deleted automatically; list them for the user.
+NOTES=()
 if [ -n "$BRANCH" ]; then
   for d in "/tmp/$BRANCH" "/tmp/${BRANCH//\//-}"; do
-    own_dir "$d" || continue
-    case " ${TMP_DIRS[*]-} " in *" $d "*) continue ;; esac
-    if [ -f "$d/.workspace" ] && [ ! -L "$d/.workspace" ] && [ "$(cat "$d/.workspace")" = "$WT" ]; then
-      TMP_DIRS+=("$d")
-    else
-      NOTES+=("kept $d: no .workspace marker for $WT; delete by hand if done")
-    fi
+    [ -d "$d" ] || continue
+    case " ${NOTES[*]-} " in *" $d:"*) continue ;; esac
+    NOTES+=("temp dir $d: not deleted; remove by hand if no longer needed")
   done
 fi
 # Open PR: keep the local branch so the work is easy to resume.
@@ -193,7 +187,6 @@ if [ -n "$BRANCH" ] && [ "$PR_STATE" != OPEN ]; then DELETE_BRANCH=1; fi
 ACTIONS=("git -C $REPO_ROOT worktree remove $WT")
 [ "$DELETE_BRANCH" = 0 ] || ACTIONS+=("git -C $REPO_ROOT update-ref -d refs/heads/$BRANCH $HEAD_SHA")
 ACTIONS+=("git -C $REPO_ROOT fetch --all --prune --quiet")
-for d in ${TMP_DIRS[@]+"${TMP_DIRS[@]}"}; do ACTIONS+=("rm -rf $d"); done
 ACTIONS+=("herdr workspace close $WS")
 
 to_json() { if [ $# -eq 0 ]; then echo '[]'; else printf '%s\n' "$@" | jq -R . | jq -sc .; fi; }
@@ -231,7 +224,6 @@ if [ "$DELETE_BRANCH" = 1 ]; then
   fi
 fi
 git -C "$REPO_ROOT" fetch --all --prune --quiet || echo "close-workspace: fetch --prune failed (ignored)" >&2
-for d in ${TMP_DIRS[@]+"${TMP_DIRS[@]}"}; do rm -rf -- "$d"; done
 # Report before closing: if this is our own workspace, closing ends this process.
 report closed
 herdr workspace close "$WS" >/dev/null
