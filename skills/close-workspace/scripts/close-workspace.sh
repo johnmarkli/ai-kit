@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # close-workspace — check a herdr worktree workspace for outstanding work; if none,
-# remove the worktree, local branch and /tmp/<branch> dir, then close the workspace.
+# remove the worktree and local branch (kept while the PR is open), then close the
+# workspace. Temp dirs are listed, not deleted.
 #
 # Usage:
 #   close-workspace.sh [--workspace <id>] [--gh-repo <owner/name>] [--execute]
@@ -31,7 +32,7 @@ while [ $# -gt 0 ]; do
     --workspace) WS="$2"; shift 2 ;;
     --gh-repo) GH_REPO="$2"; shift 2 ;;
     --execute) EXECUTE=1; shift ;;
-    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
     *) die "unknown arg: $1" ;;
   esac
 done
