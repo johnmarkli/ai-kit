@@ -59,8 +59,10 @@ inquiry → pre-appointment (MRR + HOI) → appointment (exam) → post-appointm
   `--full-tests`, integration tests, Playwright, `manual_test.py` against dev, and any
   regression run over unrelated areas. Run one anyway only if CI doesn't cover it or I ask.
 - After pushing, poll CI (`gh pr checks <n> --repo IndigoIO/project-indigo`, or
-  `--watch` in the background). On failure: `gh run view <run-id> --log-failed`, fix,
-  new commit, push, poll again.
+  `--watch` in the background). Report pending, no checks, and failing separately.
+  On failure: diagnose read-only (`gh run view <run-id> --log-failed`) and fold it into
+  the review plan (below); fix only after approval. Once a plan is approved, fixing CI
+  failures caused by the approved changes is covered; anything else, ask first.
 - PR `## Verification` says what ran locally and what's left to CI.
 
 ### Stopping prefly (or any long local check) safely
@@ -84,7 +86,8 @@ inquiry → pre-appointment (MRR + HOI) → appointment (exam) → post-appointm
 3. Run `/skill:review-and-plan` — this overrides `pr-cycle`'s "review only when asked".
    While the reviewer runs, poll CI read-only; don't edit or move HEAD.
 4. Present the review plan with any CI failures folded into **Required fixes**, and wait
-   for approval before fixing either. Approved fixes land as new commits.
+   for approval before fixing either (same rule as CI polling above). Approved fixes
+   land as new commits.
 5. If review-and-plan can't run (not pi, not in herdr, no session file), say so and run
    the `code-review` skill locally instead; don't block the PR on it.
 6. Never merge without explicit approval. When done, `/skill:close-workspace`.

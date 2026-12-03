@@ -55,7 +55,7 @@ If context is missing, ask concise clarifying questions.
 - Call out missing tests explicitly.
 
 7. Evaluate maintainability
-- Naming clarity, complexity, cohesion, duplication.
+- Naming clarity, complexity, cohesion (duplication: see step 8).
 - API consistency and backward compatibility.
 - Adherence to existing project conventions.
 

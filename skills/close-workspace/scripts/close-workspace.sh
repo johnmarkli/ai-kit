@@ -12,6 +12,10 @@ set -euo pipefail
 
 die() { echo "close-workspace: $*" >&2; exit 1; }
 
+# Ignored paths that are safe to delete with the worktree (any path component matches).
+# Anything else ignored (.env, scratch notes, ...) blocks.
+DISPOSABLE_RE='(^|/)(__pycache__|\.pytest_cache|\.ruff_cache|\.mypy_cache|\.venv|venv|node_modules|\.cache|[^/]+\.egg-info|build|dist|cdk\.out|\.playwright-mcp|\.testmondata[^/]*|\.coverage[^/]*|\.DS_Store|[^/]+\.pyc|aws-exports\.js|amplifyconfiguration\.json|pydantic_schemas|wasm)(/|$)'
+
 WS="${HERDR_WORKSPACE_ID:-}" GH_REPO="" EXECUTE=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -50,6 +54,23 @@ if [ -n "$dirty" ]; then
   block "uncommitted/untracked changes: $(printf '%s\n' "$dirty" | head -5 | tr '\n' ';')"
 fi
 
+# git worktree remove deletes ignored files without --force, so vet them.
+# --directory collapses fully-ignored dirs; expand non-disposable ones (e.g. a leftover
+# dir holding only __pycache__) so only their real contents are judged.
+ignored_files() {
+  git -C "$WT" ls-files --others --ignored --exclude-standard --directory -z \
+    | tr '\0' '\n' | grep -vE "$DISPOSABLE_RE" | while IFS= read -r p; do
+      case "$p" in
+        */) git -C "$WT" ls-files --others --ignored --exclude-standard -z -- "$p" | tr '\0' '\n' ;;
+        *) printf '%s\n' "$p" ;;
+      esac
+    done | grep -vE "$DISPOSABLE_RE"
+}
+kept_ignored="$(ignored_files || true)"
+if [ -n "$kept_ignored" ]; then
+  block "ignored files that aren't build output: $(printf '%s\n' "$kept_ignored" | head -5 | tr '\n' ';')"
+fi
+
 if [ -n "$BRANCH" ]; then
   stashes="$(git -C "$WT" stash list --format=%gs | grep -cF -e "WIP on ${BRANCH}:" -e "On ${BRANCH}:" || true)"
   [ "$stashes" = 0 ] || block "$stashes stash entr(y/ies) for $BRANCH"
@@ -61,7 +82,7 @@ on_main() {  # HEAD contained in a remote main/master
 }
 
 # --- PR state ---
-PR_JSON=null
+PR_JSON=null PR_STATE=""
 if [ -n "$BRANCH" ]; then
   repo_args=()
   [ -z "$GH_REPO" ] || repo_args=(--repo "$GH_REPO")
@@ -80,7 +101,7 @@ if [ "$PR_JSON" = null ]; then
   fi
 else
   pr_num="$(jq -r .number <<<"$PR_JSON")"
-  pr_state="$(jq -r .state <<<"$PR_JSON")"
+  PR_STATE="$(jq -r .state <<<"$PR_JSON")"
   pr_head="$(jq -r .headRefOid <<<"$PR_JSON")"
   if git -C "$WT" cat-file -e "${pr_head}^{commit}" 2>/dev/null; then
     n="$(git -C "$WT" rev-list --count HEAD "^$pr_head")"
@@ -89,7 +110,7 @@ else
     block "PR #$pr_num head $pr_head isn't available locally; fetch and re-check"
   fi
 
-  if [ "$pr_state" = OPEN ]; then
+  if [ "$PR_STATE" = OPEN ]; then
     # gh pr checks exits non-zero for failing/pending checks; parse output instead.
     checks="$(cd "$WT" && gh pr checks "$pr_num" ${repo_args[@]+"${repo_args[@]}"} --json bucket 2>/dev/null || true)"
     if ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$checks"; then
@@ -97,22 +118,26 @@ else
     else
       failing="$(jq '[.[] | select(.bucket == "fail" or .bucket == "cancel")] | length' <<<"$checks")"
       pending="$(jq '[.[] | select(.bucket == "pending")] | length' <<<"$checks")"
+      [ "$(jq length <<<"$checks")" != 0 ] || block "PR #$pr_num: no CI checks reported"
       [ "$failing" = 0 ] || block "PR #$pr_num: $failing failing CI check(s)"
       [ "$pending" = 0 ] || block "PR #$pr_num: $pending CI check(s) still running"
     fi
 
     owner_repo="$(jq -r '.url | capture("github.com/(?<o>[^/]+)/(?<r>[^/]+)/pull") | "\(.o) \(.r)"' <<<"$PR_JSON")"
     read -r owner name <<<"$owner_repo"
-    unresolved="$(gh api graphql -F owner="$owner" -F name="$name" -F number="$pr_num" -f query='
+    # Prints "<unresolved count> <hasNextPage>"; more than one page fails closed.
+    threads="$(gh api graphql -F owner="$owner" -F name="$name" -F number="$pr_num" -f query='
       query($owner: String!, $name: String!, $number: Int!) {
         repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-          reviewThreads(first: 100) { nodes { isResolved } } } } }' \
-      --jq '[.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not)] | length' \
+          reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved } } } } }' \
+      --jq '.data.repository.pullRequest.reviewThreads
+        | "\([.nodes[] | select(.isResolved | not)] | length) \(.pageInfo.hasNextPage)"' \
       2>/dev/null || echo error)"
-    case "$unresolved" in
-      0) ;;
-      error|"") block "PR #$pr_num: couldn't read review threads" ;;
-      *) block "PR #$pr_num: $unresolved unresolved review thread(s)" ;;
+    case "$threads" in
+      "0 false") ;;
+      *" true") block "PR #$pr_num: over 100 review threads; check them by hand" ;;
+      [0-9]*" false") block "PR #$pr_num: ${threads% *} unresolved review thread(s)" ;;
+      *) block "PR #$pr_num: couldn't read review threads" ;;
     esac
   fi
 fi
@@ -125,16 +150,29 @@ busy="$(jq -r --arg self "${HERDR_PANE_ID:-}" '.result.panes[]
 while IFS= read -r p; do [ -z "$p" ] || block "agent busy in pane $p"; done <<<"$busy"
 
 # --- planned actions ---
-TMP_DIRS=()
+# /tmp/<branch> is the repo convention, so it's this branch's. The dashed variant
+# (start-task-agent's prompt dir) can collide across branches: only take it when it's
+# empty or its prompt.md names this exact branch.
+own_dir() { [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ]; }
+TMP_DIRS=() NOTES=()
 if [ -n "$BRANCH" ]; then
-  for d in "/tmp/$BRANCH" "/tmp/${BRANCH//\//-}"; do
-    if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
-      case " ${TMP_DIRS[*]-} " in *" $d "*) ;; *) TMP_DIRS+=("$d") ;; esac
+  ! own_dir "/tmp/$BRANCH" || TMP_DIRS+=("/tmp/$BRANCH")
+  dashed="/tmp/${BRANCH//\//-}"
+  if [ "$dashed" != "/tmp/$BRANCH" ] && own_dir "$dashed"; then
+    if [ -z "$(ls -A "$dashed")" ] || grep -qF "Branch \`$BRANCH\`" "$dashed/prompt.md" 2>/dev/null; then
+      TMP_DIRS+=("$dashed")
+    else
+      NOTES+=("kept $dashed: no prompt.md naming branch $BRANCH")
     fi
-  done
+  fi
 fi
+# Open PR: keep the local branch so the work is easy to resume.
+DELETE_BRANCH=0
+if [ -n "$BRANCH" ] && [ "$PR_STATE" != OPEN ]; then DELETE_BRANCH=1; fi
+[ -z "$BRANCH" ] || [ "$DELETE_BRANCH" = 1 ] || NOTES+=("kept branch $BRANCH: PR still open")
+
 ACTIONS=("git -C $REPO_ROOT worktree remove $WT")
-[ -z "$BRANCH" ] || ACTIONS+=("git -C $REPO_ROOT branch -D $BRANCH")
+[ "$DELETE_BRANCH" = 0 ] || ACTIONS+=("git -C $REPO_ROOT update-ref -d refs/heads/$BRANCH $HEAD_SHA")
 ACTIONS+=("git -C $REPO_ROOT fetch --all --prune --quiet")
 for d in ${TMP_DIRS[@]+"${TMP_DIRS[@]}"}; do ACTIONS+=("rm -rf $d"); done
 ACTIONS+=("herdr workspace close $WS")
@@ -145,17 +183,25 @@ report() {
     --arg branch "$BRANCH" --arg head "$HEAD_SHA" --argjson pr "$PR_JSON" \
     --argjson blockers "$(to_json ${BLOCKERS[@]+"${BLOCKERS[@]}"})" \
     --argjson actions "$(to_json "${ACTIONS[@]}")" \
+    --argjson notes "$(to_json ${NOTES[@]+"${NOTES[@]}"})" \
     '{status:$status, workspace_id:$ws, label:$label, worktree:$wt, branch:$branch,
-      head:$head, pr:$pr, blockers:$blockers, actions:$actions}'
+      head:$head, pr:$pr, blockers:$blockers, actions:$actions, notes:$notes}'
 }
 
 if [ "${#BLOCKERS[@]}" -gt 0 ]; then report blocked; exit 3; fi
 if [ "$EXECUTE" = 0 ]; then report ready; exit 0; fi
 
 # --- execute (no --force anywhere; checks above already proved nothing is lost) ---
+# Revalidate: the network/pane checks took time, and a shell may have committed since.
+[ "$(git -C "$WT" rev-parse HEAD)" = "$HEAD_SHA" ] \
+  || die "HEAD moved since the check ($HEAD_SHA); nothing changed, re-run"
+[ -z "$(git -C "$WT" status --porcelain)" ] \
+  || die "worktree changed since the check; nothing changed, re-run"
 cd "$REPO_ROOT"
 git -C "$REPO_ROOT" worktree remove "$WT"
-[ -z "$BRANCH" ] || git -C "$REPO_ROOT" branch -D "$BRANCH" >/dev/null
+# update-ref with the old value deletes only if the branch still points at the checked SHA.
+[ "$DELETE_BRANCH" = 0 ] || git -C "$REPO_ROOT" update-ref -d "refs/heads/$BRANCH" "$HEAD_SHA" \
+  || NOTES+=("kept branch $BRANCH: it moved after the check")
 git -C "$REPO_ROOT" fetch --all --prune --quiet || echo "close-workspace: fetch --prune failed (ignored)" >&2
 for d in ${TMP_DIRS[@]+"${TMP_DIRS[@]}"}; do rm -rf -- "$d"; done
 # Report before closing: if this is our own workspace, closing ends this process.

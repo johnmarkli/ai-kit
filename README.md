@@ -209,11 +209,12 @@ bash -n skills/review-and-plan/scripts/private-temp-root.sh
 ```
 
 Checks the current (or named) herdr worktree workspace for outstanding work:
-uncommitted/untracked changes, branch stashes, local commits not in the PR, an open
-PR with failing/pending CI or unresolved threads, busy agents, unfinished plans, and
-an open Linear ticket. If anything is outstanding it reports and stops. Otherwise it
-removes the worktree (no `--force`), deletes the local branch, prunes remotes,
-removes `/tmp/<branch>`, and closes the workspace last. The script is check-only
+uncommitted/untracked changes, non-build ignored files, branch stashes, local commits
+not in the PR, an open PR with failing/pending/missing CI or unresolved threads, busy
+agents, unfinished plans, and an open Linear ticket. If anything is outstanding it
+reports and stops. Otherwise it removes the worktree (no `--force`), deletes the local
+branch (kept while the PR is open), prunes remotes, removes `/tmp/<branch>`, and
+closes the workspace last. The script is check-only
 unless passed `--execute`.
 
 ```bash

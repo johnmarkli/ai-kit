@@ -21,6 +21,12 @@ if name == 'herdr':
     if args[:2] == ['workspace', 'get']:
         print(json.dumps(cfg['workspace']))
     elif args[:2] == ['pane', 'list']:
+        if cfg.get('commit_during_check'):  # simulate a shell committing mid-check
+            import subprocess
+            wt = cfg['workspace']['result']['workspace']['worktree']['checkout_path']
+            Path(wt, 'late.txt').write_text('late')
+            subprocess.run(['git', '-C', wt, 'add', '.'], check=True)
+            subprocess.run(['git', '-C', wt, 'commit', '-qm', 'late'], check=True)
         print(json.dumps({'result': {'panes': cfg['panes']}}))
     else:
         print('{}')
@@ -32,7 +38,7 @@ elif name == 'gh':
         print(json.dumps(checks))
         sys.exit(8 if any(c['bucket'] != 'pass' for c in checks) else 0)
     elif args[:2] == ['api', 'graphql']:
-        print(cfg['unresolved'])
+        print(cfg['threads'])
 """
 
 
@@ -102,7 +108,7 @@ class CloseWorkspaceTests(unittest.TestCase):
             ],
             "prs": [self.pr("MERGED")],
             "checks": [{"bucket": "pass"}],
-            "unresolved": 0,
+            "threads": "0 false",
         }
         self.env = dict(
             os.environ,
@@ -157,7 +163,7 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.assertEqual(data["status"], "ready")
         self.assertEqual(data["blockers"], [])
         self.assertEqual(data["actions"][-1], "herdr workspace close w9")
-        self.assertIn(f"rm -rf {self.tmpdir}", data["actions"])
+        self.assertIn(f"rm -rf {self.tmpdir}", data["actions"])  # empty dashed dir
         self.assert_untouched()
 
     def test_execute_cleans_up_and_closes_workspace_last(self):
@@ -187,17 +193,79 @@ class CloseWorkspaceTests(unittest.TestCase):
     def test_open_pr_with_failing_ci_and_threads_blocks(self):
         self.cfg["prs"] = [self.pr("OPEN")]
         self.cfg["checks"] = [{"bucket": "fail"}, {"bucket": "pending"}]
-        self.cfg["unresolved"] = 2
+        self.cfg["threads"] = "2 false"
         data = self.assert_blocked("failing CI")
         joined = " ".join(data["blockers"])
         self.assertIn("still running", joined)
         self.assertIn("2 unresolved review thread", joined)
 
-    def test_open_pr_green_and_resolved_is_ready(self):
+    def test_open_pr_green_and_resolved_keeps_branch(self):
         self.cfg["prs"] = [self.pr("MERGED", head="0" * 40), self.pr("OPEN")]
-        r, data = self.run_script()
+        r, data = self.run_script("--execute")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(data["pr"]["state"], "OPEN")
+        self.assertFalse(self.wt.exists())
+        self.assertEqual(git(self.repo, "rev-parse", self.branch), self.head)
+        self.assertTrue(any("PR still open" in n for n in data["notes"]))
+
+    def test_open_pr_without_checks_blocks(self):
+        self.cfg["prs"] = [self.pr("OPEN")]
+        self.cfg["checks"] = []
+        self.assert_blocked("no CI checks")
+
+    def test_more_than_one_page_of_threads_blocks(self):
+        self.cfg["prs"] = [self.pr("OPEN")]
+        self.cfg["threads"] = "0 true"
+        self.assert_blocked("over 100 review threads")
+
+    def test_unreadable_threads_block(self):
+        self.cfg["prs"] = [self.pr("OPEN")]
+        self.cfg["threads"] = "error"
+        self.assert_blocked("couldn't read review threads")
+
+    def test_non_disposable_ignored_file_blocks(self):
+        (self.wt / ".gitignore").write_text(".venv/\nnotes.md\n")
+        git(self.wt, "add", ".")
+        git(self.wt, "commit", "-qm", "ignore notes")
+        self.head = git(self.wt, "rev-parse", "HEAD")
+        self.cfg["prs"] = [self.pr("MERGED")]
+        (self.wt / "notes.md").write_text("scratch\n")
+        self.assert_blocked("notes.md")
+
+    def test_ignored_dir_with_only_build_output_is_ready(self):
+        cache = self.wt / "pkg" / "leftover" / "__pycache__"
+        cache.mkdir(parents=True)
+        (cache / "m.cpython-312.pyc").write_text("x")
+        (self.wt / ".gitignore").write_text(".venv/\n__pycache__/\n")
+        git(self.wt, "add", ".gitignore")
+        git(self.wt, "commit", "-qm", "ignore pycache")
+        self.head = git(self.wt, "rev-parse", "HEAD")
+        self.cfg["prs"] = [self.pr("MERGED")]
+        r, data = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(data["blockers"], [])
+
+    def test_commit_after_check_aborts_before_removal(self):
+        self.cfg["commit_during_check"] = True
+        r, _ = self.run_script("--execute")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("HEAD moved", r.stderr)
+        self.assert_untouched()
+
+    def test_dashed_tmp_dir_with_matching_prompt_is_removed(self):
+        (self.tmpdir / "prompt.md").write_text(f"X-1: t\nBranch `{self.branch}` is checked out\n")
+        (self.tmpdir / "prefly.log").write_text("l")
+        r, _ = self.run_script("--execute")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.tmpdir.exists())
+
+    def test_dashed_tmp_dir_of_another_branch_is_kept(self):
+        (self.tmpdir / "prompt.md").write_text("Branch `someone-else/x` is checked out\n")
+        (self.tmpdir / "prefly.log").write_text("l")
+        r, data = self.run_script("--execute")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.tmpdir.exists())
+        self.assertTrue(any("no prompt.md naming" in n for n in data["notes"]))
 
     def test_no_pr_and_not_on_main_blocks(self):
         self.cfg["prs"] = []

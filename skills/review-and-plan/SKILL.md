@@ -82,12 +82,12 @@ no git mutations or published comments, no recursive `review-and-plan` invocatio
     step are C findings.
   - Review points **H1, H2, ...**: genuine judgment calls for a human, with options
     and a recommendation.
-  - Verification (run vs left to CI vs unverified), pattern changes, risk/blast
-    radius, and overlaps with in-flight work, per code-review's output format.
+  - Verification (checks run vs left to CI vs unverified, plus test gaps), pattern
+    changes, risk/blast radius, and overlaps with in-flight work, per code-review's
+    output format.
   - Worthwhile optional simplifications **S1, S2, ...** with location, reduction,
     why safe (traced callers/contracts), and focused validation.
-  - Test gaps, checks actually run vs suggested, and merge recommendation based
-    on correctness (not optional cleanup).
+  - Merge recommendation based on correctness (not optional cleanup).
   - **What I would preserve.**
   - Say explicitly when either pass finds nothing. No finding quotas or style nits.
   - End with the literal marker **REVIEW_AND_PLAN_COMPLETE** only after both passes.
