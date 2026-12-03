@@ -68,7 +68,11 @@ fi
 # dir holding only __pycache__) so only their real contents are judged.
 # Prints keepers; returns non-zero if git can't list them (callers fail closed).
 ignored_keepers() {
-  local top p sub
+  local top p sub envs
+  # .env files hide inside collapsed dirs (e.g. .venv/), so find them separately.
+  envs="$(git -C "$WT" ls-files --others --ignored --exclude-standard -z \
+    -- ':(glob)**/.env' ':(glob)**/.env.*' | tr '\0' '\n')" || return 1
+  [ -z "$envs" ] || printf '%s\n' "$envs"
   top="$(git -C "$WT" ls-files --others --ignored --exclude-standard --directory -z | tr '\0' '\n')" || return 1
   while IFS= read -r p; do
     case "$p" in
@@ -80,7 +84,7 @@ ignored_keepers() {
 }
 check_ignored() {
   local kept
-  kept="$(ignored_keepers)" || { echo "couldn't list ignored files"; return; }
+  kept="$(ignored_keepers | sort -u)" || { echo "couldn't list ignored files"; return; }
   [ -z "$kept" ] || echo "ignored files that aren't build output: $(printf '%s\n' "$kept" | head -5 | tr '\n' ';')"
 }
 ignored_problem="$(check_ignored)"
@@ -217,7 +221,9 @@ if [ "$EXECUTE" = 0 ]; then report ready; exit 0; fi
 cd "$REPO_ROOT"
 git -C "$REPO_ROOT" worktree remove "$WT"
 if [ "$DELETE_BRANCH" = 1 ]; then
-  if git -C "$REPO_ROOT" worktree list --porcelain | grep -qxF "branch refs/heads/$BRANCH"; then
+  if ! wl="$(git -C "$REPO_ROOT" worktree list --porcelain)"; then
+    NOTES+=("kept branch $BRANCH: couldn't list worktrees")
+  elif grep -qxF "branch refs/heads/$BRANCH" <<<"$wl"; then
     NOTES+=("kept branch $BRANCH: checked out in another worktree")
   # update-ref with the old value deletes only if the branch still points at the checked SHA.
   elif ! git -C "$REPO_ROOT" update-ref -d "refs/heads/$BRANCH" "$HEAD_SHA"; then

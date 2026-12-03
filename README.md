@@ -222,8 +222,10 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s skills/close-workspace
 bash -n skills/close-workspace/scripts/close-workspace.sh
 ```
 
-Agent launches keep prompt and profile text out of argv (pi gets the context file
-path and `@<prompt-file>`), so a stray `pkill -f <word>` can't match a session:
+Covered launches keep text out of argv: pi gets the profile context as a file path,
+and `start-task-agent` passes prompts by reference (`@<file>` for pi/omp). Claude/omp
+profile text and prompts passed directly to `run-agent` are still literal arguments,
+so the "no pattern-based kills" rule (indigo profile) is the real protection:
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests -v

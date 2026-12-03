@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -281,15 +282,34 @@ class CloseWorkspaceTests(unittest.TestCase):
         (self.wt / "docs" / "build" / "scratch.md").write_text("s")
         self.assert_blocked("docs/build/scratch.md")
 
-    def test_env_file_blocks_even_in_tool_dir(self):
-        (self.wt / ".venv" / ".env").write_text("S=1")
+    def test_env_file_inside_collapsed_tool_dir_blocks(self):
+        # Only a nested .env: .venv/ is collapsed by git, so this needs its own scan.
+        (self.wt / ".venv" / ".env.local").write_text("S=1")
+        self.assert_blocked(".venv/.env.local")
+
+    def test_root_env_file_blocks(self):
         (self.wt / ".gitignore").write_text(".venv/\n.env\n")
-        (self.wt / ".env").write_text("S=1")
         git(self.wt, "add", ".gitignore")
         git(self.wt, "commit", "-qm", "ignore env")
         self.head = git(self.wt, "rev-parse", "HEAD")
         self.cfg["prs"] = [self.pr("MERGED")]
+        (self.wt / ".env").write_text("S=1")
         self.assert_blocked(".env")
+
+    def test_worktree_listing_failure_keeps_branch(self):
+        real_git = shutil.which("git")
+        wrapper = self.bin / "git"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            'case " $* " in *" worktree list "*) exit 1 ;; esac\n'
+            f'exec {real_git} "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        r, data = self.run_script("--execute")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.wt.exists())
+        self.assertEqual(git(self.repo, "rev-parse", self.branch), self.head)
+        self.assertTrue(any("couldn't list worktrees" in n for n in data["notes"]))
 
     def test_exact_build_output_path_is_ready(self):
         (self.wt / ".gitignore").write_text(".venv/\ndist/\n")
