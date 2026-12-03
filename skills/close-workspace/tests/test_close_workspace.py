@@ -27,6 +27,9 @@ if name == 'herdr':
             Path(wt, 'late.txt').write_text('late')
             subprocess.run(['git', '-C', wt, 'add', '.'], check=True)
             subprocess.run(['git', '-C', wt, 'commit', '-qm', 'late'], check=True)
+        if cfg.get('ignored_during_check'):  # an ignored scratch file appears mid-check
+            wt = cfg['workspace']['result']['workspace']['worktree']['checkout_path']
+            Path(wt, '.venv', '..', 'notes.md').write_text('late note')
         print(json.dumps({'result': {'panes': cfg['panes']}}))
     else:
         print('{}')
@@ -87,6 +90,7 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.tmpdir = Path("/tmp") / self.branch.replace("/", "-")
         self.tmpdir.mkdir(exist_ok=True)
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.tmpdir)]))
+        (self.tmpdir / ".workspace").write_text(f"{self.wt}\n")  # start-task-agent marker
 
         self.cfg = {
             "workspace": {
@@ -163,7 +167,7 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.assertEqual(data["status"], "ready")
         self.assertEqual(data["blockers"], [])
         self.assertEqual(data["actions"][-1], "herdr workspace close w9")
-        self.assertIn(f"rm -rf {self.tmpdir}", data["actions"])  # empty dashed dir
+        self.assertIn(f"rm -rf {self.tmpdir}", data["actions"])  # marker matches
         self.assert_untouched()
 
     def test_execute_cleans_up_and_closes_workspace_last(self):
@@ -252,20 +256,76 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.assertIn("HEAD moved", r.stderr)
         self.assert_untouched()
 
-    def test_dashed_tmp_dir_with_matching_prompt_is_removed(self):
-        (self.tmpdir / "prompt.md").write_text(f"X-1: t\nBranch `{self.branch}` is checked out\n")
-        (self.tmpdir / "prefly.log").write_text("l")
-        r, _ = self.run_script("--execute")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse(self.tmpdir.exists())
-
-    def test_dashed_tmp_dir_of_another_branch_is_kept(self):
-        (self.tmpdir / "prompt.md").write_text("Branch `someone-else/x` is checked out\n")
+    def test_tmp_dir_with_marker_for_other_worktree_is_kept(self):
+        (self.tmpdir / ".workspace").write_text("/elsewhere/other-repo/wt\n")
         (self.tmpdir / "prefly.log").write_text("l")
         r, data = self.run_script("--execute")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(self.tmpdir.exists())
-        self.assertTrue(any("no prompt.md naming" in n for n in data["notes"]))
+        self.assertTrue(any("no .workspace marker" in n for n in data["notes"]))
+
+    def test_tmp_dir_without_marker_is_kept(self):
+        (self.tmpdir / ".workspace").unlink()
+        (self.tmpdir / "prompt.md").write_text(f"Branch `{self.branch}` is checked out\n")
+        r, data = self.run_script("--execute")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.tmpdir.exists())
+
+    def test_ignored_files_in_generic_build_dir_block(self):
+        (self.wt / ".gitignore").write_text(".venv/\nbuild/\n")
+        git(self.wt, "add", ".")
+        git(self.wt, "commit", "-qm", "ignore build")
+        self.head = git(self.wt, "rev-parse", "HEAD")
+        self.cfg["prs"] = [self.pr("MERGED")]
+        (self.wt / "docs" / "build").mkdir(parents=True)
+        (self.wt / "docs" / "build" / "scratch.md").write_text("s")
+        self.assert_blocked("docs/build/scratch.md")
+
+    def test_env_file_blocks_even_in_tool_dir(self):
+        (self.wt / ".venv" / ".env").write_text("S=1")
+        (self.wt / ".gitignore").write_text(".venv/\n.env\n")
+        (self.wt / ".env").write_text("S=1")
+        git(self.wt, "add", ".gitignore")
+        git(self.wt, "commit", "-qm", "ignore env")
+        self.head = git(self.wt, "rev-parse", "HEAD")
+        self.cfg["prs"] = [self.pr("MERGED")]
+        self.assert_blocked(".env")
+
+    def test_exact_build_output_path_is_ready(self):
+        (self.wt / ".gitignore").write_text(".venv/\ndist/\n")
+        git(self.wt, "add", ".")
+        git(self.wt, "commit", "-qm", "ignore dist")
+        self.head = git(self.wt, "rev-parse", "HEAD")
+        self.cfg["prs"] = [self.pr("MERGED")]
+        out = self.wt / "lambdas" / "email" / "dist"
+        out.mkdir(parents=True)
+        (out / "index.js").write_text("x")
+        r, data = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(data["blockers"], [])
+
+    def test_ignored_file_written_mid_check_aborts(self):
+        (self.wt / ".gitignore").write_text(".venv/\nnotes.md\n")
+        git(self.wt, "add", ".")
+        git(self.wt, "commit", "-qm", "ignore notes")
+        self.head = git(self.wt, "rev-parse", "HEAD")
+        self.cfg["prs"] = [self.pr("MERGED")]
+        self.cfg["ignored_during_check"] = True
+        r, _ = self.run_script("--execute")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("ignored files changed", r.stderr)
+        self.assert_untouched()
+        self.assertTrue((self.wt / "notes.md").exists())
+
+    def test_branch_checked_out_elsewhere_is_kept(self):
+        other = Path(self.temp.name) / "other-wt"
+        git(self.repo, "worktree", "add", "-q", "--force", str(other), self.branch)
+        r, data = self.run_script("--execute")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.wt.exists())
+        self.assertEqual(git(self.repo, "rev-parse", self.branch), self.head)
+        self.assertEqual(git(other, "rev-parse", "HEAD"), self.head)
+        self.assertTrue(any("another worktree" in n for n in data["notes"]))
 
     def test_no_pr_and_not_on_main_blocks(self):
         self.cfg["prs"] = []

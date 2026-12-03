@@ -213,13 +213,20 @@ uncommitted/untracked changes, non-build ignored files, branch stashes, local co
 not in the PR, an open PR with failing/pending/missing CI or unresolved threads, busy
 agents, unfinished plans, and an open Linear ticket. If anything is outstanding it
 reports and stops. Otherwise it removes the worktree (no `--force`), deletes the local
-branch (kept while the PR is open), prunes remotes, removes `/tmp/<branch>`, and
-closes the workspace last. The script is check-only
+branch (kept while the PR is open or checked out elsewhere), prunes remotes, removes
+temp dirs marked for that worktree by `start-task-agent`, and closes the workspace last. The script is check-only
 unless passed `--execute`.
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s skills/close-workspace/tests -v
 bash -n skills/close-workspace/scripts/close-workspace.sh
+```
+
+Agent launches keep prompt and profile text out of argv (pi gets the context file
+path and `@<prompt-file>`), so a stray `pkill -f <word>` can't match a session:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests -v
 ```
 
 ## Notes

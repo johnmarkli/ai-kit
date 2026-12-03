@@ -63,6 +63,8 @@ Don't put secrets or PHI in the file. Refer to IDs, not patient data.
 The script passes the prompt by reference (`@<file>` for pi/omp), never inline: inlined
 text ends up in the agent's command line, where a stray `pkill -f <word>` from any
 workspace can kill the session. Keep the prompt file until the agent has started.
+It also writes `/tmp/<branch-with-dashes>/.workspace` (the worktree path), which
+`close-workspace` requires before deleting that temp dir.
 
 ```bash
 ~/dev/ai-kit/skills/start-task-agent/scripts/start-task-agent.sh \

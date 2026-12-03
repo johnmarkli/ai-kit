@@ -12,9 +12,18 @@ set -euo pipefail
 
 die() { echo "close-workspace: $*" >&2; exit 1; }
 
-# Ignored paths that are safe to delete with the worktree (any path component matches).
-# Anything else ignored (.env, scratch notes, ...) blocks.
-DISPOSABLE_RE='(^|/)(__pycache__|\.pytest_cache|\.ruff_cache|\.mypy_cache|\.venv|venv|node_modules|\.cache|[^/]+\.egg-info|build|dist|cdk\.out|\.playwright-mcp|\.testmondata[^/]*|\.coverage[^/]*|\.DS_Store|[^/]+\.pyc|aws-exports\.js|amplifyconfiguration\.json|pydantic_schemas|wasm)(/|$)'
+# Ignored paths that are safe to delete with the worktree. Anything else ignored
+# (scratch notes, ...) blocks, and .env files always block.
+# Tool-owned dirs/files: disposable wherever they appear.
+export CW_TOOL_RE='(^|/)(__pycache__|\.pytest_cache|\.ruff_cache|\.mypy_cache|\.venv|venv|node_modules|\.cache|[^/]+\.egg-info|\.testmondata[^/]*|\.coverage[^/]*|\.DS_Store|[^/]+\.pyc)(/|$)'
+# Build output: only at these exact repo paths (a generic `build/` could hold notes).
+export CW_BUILD_RE='^(portal/amplify/backend/api/portal/build|lambdas/[^/]+/dist|portal/public/wasm|pydantic_schemas|cdk/cdk\.out|\.playwright-mcp|portal/src/aws-exports\.js|portal/src/amplifyconfiguration\.json)(/|$)'
+export CW_ENV_RE='(^|/)\.env([.][^/]*)?$'
+# Prints the paths from stdin that must not be deleted.
+keepers() {
+  awk '{ p = $0 } p == "" { next }
+    p ~ ENVIRON["CW_ENV_RE"] || !(p ~ ENVIRON["CW_TOOL_RE"] || p ~ ENVIRON["CW_BUILD_RE"])'
+}
 
 WS="${HERDR_WORKSPACE_ID:-}" GH_REPO="" EXECUTE=0
 while [ $# -gt 0 ]; do
@@ -57,19 +66,25 @@ fi
 # git worktree remove deletes ignored files without --force, so vet them.
 # --directory collapses fully-ignored dirs; expand non-disposable ones (e.g. a leftover
 # dir holding only __pycache__) so only their real contents are judged.
-ignored_files() {
-  git -C "$WT" ls-files --others --ignored --exclude-standard --directory -z \
-    | tr '\0' '\n' | grep -vE "$DISPOSABLE_RE" | while IFS= read -r p; do
-      case "$p" in
-        */) git -C "$WT" ls-files --others --ignored --exclude-standard -z -- "$p" | tr '\0' '\n' ;;
-        *) printf '%s\n' "$p" ;;
-      esac
-    done | grep -vE "$DISPOSABLE_RE"
+# Prints keepers; returns non-zero if git can't list them (callers fail closed).
+ignored_keepers() {
+  local top p sub
+  top="$(git -C "$WT" ls-files --others --ignored --exclude-standard --directory -z | tr '\0' '\n')" || return 1
+  while IFS= read -r p; do
+    case "$p" in
+      */) sub="$(git -C "$WT" ls-files --others --ignored --exclude-standard -z -- "$p" | tr '\0' '\n')" || return 1
+          printf '%s\n' "$sub" | keepers ;;
+      *) printf '%s\n' "$p" ;;
+    esac
+  done < <(printf '%s\n' "$top" | keepers)
 }
-kept_ignored="$(ignored_files || true)"
-if [ -n "$kept_ignored" ]; then
-  block "ignored files that aren't build output: $(printf '%s\n' "$kept_ignored" | head -5 | tr '\n' ';')"
-fi
+check_ignored() {
+  local kept
+  kept="$(ignored_keepers)" || { echo "couldn't list ignored files"; return; }
+  [ -z "$kept" ] || echo "ignored files that aren't build output: $(printf '%s\n' "$kept" | head -5 | tr '\n' ';')"
+}
+ignored_problem="$(check_ignored)"
+[ -z "$ignored_problem" ] || block "$ignored_problem"
 
 if [ -n "$BRANCH" ]; then
   stashes="$(git -C "$WT" stash list --format=%gs | grep -cF -e "WIP on ${BRANCH}:" -e "On ${BRANCH}:" || true)"
@@ -150,21 +165,21 @@ busy="$(jq -r --arg self "${HERDR_PANE_ID:-}" '.result.panes[]
 while IFS= read -r p; do [ -z "$p" ] || block "agent busy in pane $p"; done <<<"$busy"
 
 # --- planned actions ---
-# /tmp/<branch> is the repo convention, so it's this branch's. The dashed variant
-# (start-task-agent's prompt dir) can collide across branches: only take it when it's
-# empty or its prompt.md names this exact branch.
+# Temp dirs (/tmp/<branch>, /tmp/<branch-with-dashes>) can collide across repos and
+# branches, so only remove one whose .workspace marker (written by start-task-agent)
+# names this worktree. Unmarked dirs are kept and listed.
 own_dir() { [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ]; }
 TMP_DIRS=() NOTES=()
 if [ -n "$BRANCH" ]; then
-  ! own_dir "/tmp/$BRANCH" || TMP_DIRS+=("/tmp/$BRANCH")
-  dashed="/tmp/${BRANCH//\//-}"
-  if [ "$dashed" != "/tmp/$BRANCH" ] && own_dir "$dashed"; then
-    if [ -z "$(ls -A "$dashed")" ] || grep -qF "Branch \`$BRANCH\`" "$dashed/prompt.md" 2>/dev/null; then
-      TMP_DIRS+=("$dashed")
+  for d in "/tmp/$BRANCH" "/tmp/${BRANCH//\//-}"; do
+    own_dir "$d" || continue
+    case " ${TMP_DIRS[*]-} " in *" $d "*) continue ;; esac
+    if [ -f "$d/.workspace" ] && [ ! -L "$d/.workspace" ] && [ "$(cat "$d/.workspace")" = "$WT" ]; then
+      TMP_DIRS+=("$d")
     else
-      NOTES+=("kept $dashed: no prompt.md naming branch $BRANCH")
+      NOTES+=("kept $d: no .workspace marker for $WT; delete by hand if done")
     fi
-  fi
+  done
 fi
 # Open PR: keep the local branch so the work is easy to resume.
 DELETE_BRANCH=0
@@ -197,11 +212,18 @@ if [ "$EXECUTE" = 0 ]; then report ready; exit 0; fi
   || die "HEAD moved since the check ($HEAD_SHA); nothing changed, re-run"
 [ -z "$(git -C "$WT" status --porcelain)" ] \
   || die "worktree changed since the check; nothing changed, re-run"
+[ -z "$(check_ignored)" ] \
+  || die "ignored files changed since the check; nothing changed, re-run"
 cd "$REPO_ROOT"
 git -C "$REPO_ROOT" worktree remove "$WT"
-# update-ref with the old value deletes only if the branch still points at the checked SHA.
-[ "$DELETE_BRANCH" = 0 ] || git -C "$REPO_ROOT" update-ref -d "refs/heads/$BRANCH" "$HEAD_SHA" \
-  || NOTES+=("kept branch $BRANCH: it moved after the check")
+if [ "$DELETE_BRANCH" = 1 ]; then
+  if git -C "$REPO_ROOT" worktree list --porcelain | grep -qxF "branch refs/heads/$BRANCH"; then
+    NOTES+=("kept branch $BRANCH: checked out in another worktree")
+  # update-ref with the old value deletes only if the branch still points at the checked SHA.
+  elif ! git -C "$REPO_ROOT" update-ref -d "refs/heads/$BRANCH" "$HEAD_SHA"; then
+    NOTES+=("kept branch $BRANCH: it moved after the check")
+  fi
+fi
 git -C "$REPO_ROOT" fetch --all --prune --quiet || echo "close-workspace: fetch --prune failed (ignored)" >&2
 for d in ${TMP_DIRS[@]+"${TMP_DIRS[@]}"}; do rm -rf -- "$d"; done
 # Report before closing: if this is our own workspace, closing ends this process.

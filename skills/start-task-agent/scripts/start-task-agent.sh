@@ -108,6 +108,12 @@ ws_id="$(jq -r '.result.workspace.workspace_id // empty' <<<"$wt_json")"
 wt_path="$(jq -r '.result.worktree.path // empty' <<<"$wt_json")"
 [ -n "$pane_id" ] || die "worktree create returned no pane: $wt_json"
 
+# Ownership marker: close-workspace removes this temp dir only if it names this worktree.
+TMP_DIR="/tmp/${BRANCH//\//-}"
+if [ -n "$wt_path" ]; then
+  mkdir -p "$TMP_DIR" && printf '%s\n' "$wt_path" > "$TMP_DIR/.workspace"
+fi
+
 # Fresh panes need a moment to reach an interactive shell prompt.
 sleep 2
 herdr pane run "$pane_id" "$AGENT_CMD" >/dev/null

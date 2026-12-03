@@ -25,9 +25,10 @@ file. Your job is the judgment checks the script can't see, and the report.
 Use `--gh-repo IndigoIO/project-indigo` for indigo. Exit 3 = blocked; JSON lists
 `blockers`, the `pr`, and the exact `actions` it would take. It blocks on:
 - uncommitted/untracked changes or stashes for the branch
-- ignored files that aren't build output (`.env`, scratch notes, ...): `git worktree
-  remove` deletes ignored files, so only a built-in list (`.venv`, caches,
-  `node_modules`, `build`/`dist`, `*.egg-info`, generated portal config, ...) passes
+- ignored files that aren't build output: `git worktree remove` deletes ignored files,
+  so only tool-owned paths (`.venv`, `node_modules`, caches, `__pycache__`,
+  `*.egg-info`, ...) anywhere, and build output at exact indigo paths (e.g.
+  `lambdas/*/dist/`, `portal/public/wasm/`), pass. `.env*` files always block
 - local commits not in the PR head (or, with no PR, commits not on `main`)
 - open PR with failing/cancelled or still-running CI, or unresolved review threads
 - an open PR with no CI checks reported, or over 100 review threads (can't verify)
@@ -57,11 +58,15 @@ Treat each as a blocker when it applies:
 ```bash
 <skill-dir>/scripts/close-workspace.sh --workspace <ws> [--gh-repo <owner/name>] --execute
 ```
-  It re-runs every check and re-verifies HEAD and a clean tree just before acting, then
-  removes the worktree (no `--force`), deletes the local branch only if the PR isn't open
-  and the branch still points at the checked commit, prunes remotes, removes
-  `/tmp/<branch>` (and `/tmp/<branch-with-dashes>` only if empty or its `prompt.md`
-  names this branch), and closes the workspace **last**.
+  It re-runs every check and re-verifies HEAD, a clean tree, and ignored files just
+  before acting, then
+  removes the worktree (no `--force`), deletes the local branch only if the PR isn't
+  open, it isn't checked out elsewhere, and it still points at the checked commit,
+  prunes remotes, removes
+  temp dirs (`/tmp/<branch>`, `/tmp/<branch-with-dashes>`) whose `.workspace` marker
+  (written by `start-task-agent`) names this worktree, and closes the workspace
+  **last**. Unmarked temp dirs are kept and listed in `notes`; mention them to the
+  user rather than deleting them yourself.
 
 ## 4. Report
 Give the closed workspace label, branch, PR (number + state), and what was removed.
