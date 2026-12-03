@@ -99,4 +99,5 @@ Briefly give the user:
 
 ## Cleanup (when the user asks)
 Use `../close-workspace/SKILL.md`: it refuses while work is outstanding, then removes
-the worktree, branch, and temp dir and closes the workspace.
+the worktree and branch (kept while the PR is open) and closes the workspace. Temp
+dirs are listed, not deleted.
