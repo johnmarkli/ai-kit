@@ -92,6 +92,20 @@ inquiry → pre-appointment (MRR + HOI) → appointment (exam) → post-appointm
    the `code-review` skill locally instead; don't block the PR on it.
 6. Never merge without explicit approval. When done, `/skill:close-workspace`.
 
+### Merging without breaking stacked PRs
+- Merge with `gh pr merge <n> --repo IndigoIO/project-indigo --squash` — **never
+  `--delete-branch`** (overrides `pr-cycle`). The repo auto-deletes merged head
+  branches, and then GitHub retargets PRs based on them. `--delete-branch` deletes the
+  ref through the API instead, which closes every open PR stacked on it.
+- Before merging, check for dependents:
+  `gh pr list --repo IndigoIO/project-indigo --base <head-branch> --state open`.
+  If any, retarget each to the merging PR's base first
+  (`gh api -X PATCH repos/IndigoIO/project-indigo/pulls/<dep> -f base=<base>`; `gh pr
+  edit` fails on this repo). After merging, confirm they're still open. For `gh stack`
+  stacks, use `gh stack merge` per the `stacked-prs` skill.
+- Never delete a remote branch that's the base of an open PR (`git push --delete`,
+  `gh api -X DELETE …/git/refs/…`). Local cleanup is `git branch -D` + `git fetch --prune`.
+
 ## Code conventions
 
 - Thin entry points (`handler.py`/`main.py`/router): parse input (Pydantic) → build deps → `service.process()` → map errors. Template: `lambdas/hoi/hoi_gen/handler.py`.
