@@ -45,9 +45,11 @@ Treat each as a blocker when it applies:
   questions, promised follow-ups not done. From outside, read each agent pane's recent
   output (`herdr agent read <pane> --source recent-unwrapped --lines 300`) for the same.
 - **Ticket:** if the branch/label names one (e.g. `GET-1234`), fetch it
-  (`linear_get_issue`). Not Done/Canceled while the PR is merged or absent → report as
-  outstanding (work not finished, or ticket needs updating). Don't change ticket state
-  unless asked.
+  (`linear_get_issue`). Any completed-type state counts as done, including **Pending
+  Deploy**: the code is merged and only waiting on a deploy, so the workspace is safe
+  to close. Canceled counts as done too. Any other state while the PR is merged or
+  absent → report as outstanding (work not finished, or ticket needs updating).
+  Don't change ticket state unless asked.
 - **Follow-ups:** deferred items from the review plan or PR "Notes" that have no ticket
   yet.
 
