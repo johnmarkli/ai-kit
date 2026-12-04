@@ -87,9 +87,9 @@ class AgentMuxTests(unittest.TestCase):
         for key in ("HERDR_ENV", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID"):
             self.env.pop(key, None)
 
-    def mux(self, *args):
-        return subprocess.run(["bash", str(MUX), *args], env=self.env, text=True,
-                              capture_output=True, check=False)
+    def mux(self, *args, bash="bash", env=None):
+        return subprocess.run([bash, str(MUX), *args], env={**self.env, **(env or {})},
+                              text=True, capture_output=True, check=False)
 
     def calls(self):
         if not self.log.exists():
@@ -165,6 +165,37 @@ class AgentMuxTests(unittest.TestCase):
 
     def test_rex_draft_in_editor_is_still_idle(self):
         self.assert_screen(f"{BORDER}\ndraft line one\ndraft line two\n{BORDER}\n{FOOTER}", "idle")
+        # A long draft pushes the upper border far above the lower one.
+        long_draft = "".join(f"draft line {i}\n" for i in range(30))
+        self.assert_screen(f"Earlier reply.\n{BORDER}\n{long_draft}{BORDER}\n{FOOTER}", "idle")
+
+    def test_rex_loader_rule_needs_the_indicator_line(self):
+        prose = "We were Working... (esc to interrupt) earlier, see above."
+        self.assert_screen(f"{prose}\n{IDLE_UI}", "idle")
+        self.assert_screen(f"Working... (esc to interrupt)\n{IDLE_UI}", "working")
+
+    def test_rex_empty_capture_is_unknown(self):
+        self.assert_screen("", "unknown")
+        self.assert_screen("\n\n   \n", "unknown")
+
+    def test_rex_states_in_c_locale(self):
+        # Border detection must not depend on a UTF-8 locale.
+        for screen, expected in ((IDLE_UI, "idle"), (WORKING_BORDER_UI, "working"),
+                                 (MODEL_DIALOG_UI, "blocked")):
+            self.screen.write_text(screen)
+            result = self.mux("status", "block:b1", env={"LC_ALL": "C", "LANG": "C"})
+            self.assertEqual(result.stdout.strip(), expected, screen)
+
+    @unittest.skipUnless(
+        Path("/bin/bash").exists()
+        and subprocess.run(["/bin/bash", "-c", "((BASH_VERSINFO[0] < 4))"]).returncode == 0,
+        "needs bash 3.x at /bin/bash (macOS)")
+    def test_rex_bash_3_compatibility(self):
+        for screen, expected in ((IDLE_UI, "idle"), ("", "unknown"), (MODEL_DIALOG_UI, "blocked")):
+            self.screen.write_text(screen)
+            result = self.mux("status", "block:b1", bash="/bin/bash")
+            self.assertEqual((result.returncode, result.stdout.strip()), (0, expected),
+                             result.stderr)
 
     def test_rex_unknown_without_pi_editor(self):
         self.assert_screen("Earlier output\n/tmp\n➜\n", "unknown")
@@ -183,6 +214,27 @@ class AgentMuxTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("not idle", result.stderr)
         self.assertFalse(any(c[:2] in (["rex", "send"], ["rex", "send-key"]) for c in self.calls()))
+
+    def test_rex_prompt_refuses_to_append_to_an_existing_draft(self):
+        self.screen.write_text(f"{BORDER}\nleft over from a failed attempt\n{BORDER}\n{FOOTER}")
+        result = self.mux("prompt", "block:b1", str(self.write_prompt()))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unsent text", result.stderr)
+        self.assertFalse(any(c[1] in ("send", "send-key") for c in self.calls()))
+
+    def test_rex_prompt_submits_whatever_the_pasted_text_looks_like(self):
+        after = self.root / "after.txt"
+        for editor in ("line one\nPress Enter to select an option",   # shown in full
+                       "".join(f"line {i}\n" for i in range(20)),     # long, upper border far up
+                       "[paste #1 +16 lines]"):                        # pi collapses big pastes
+            with self.subTest(editor=editor[:20]):
+                for extra in (self.log, Path(f"{self.log}.sent")):
+                    extra.unlink(missing_ok=True)
+                after.write_text(f"{BORDER}\n{editor}\n{BORDER}\n{FOOTER}")
+                self.env["SCREEN_AFTER_SEND"] = str(after)
+                result = self.mux("prompt", "block:b1", str(self.write_prompt()))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.calls()[-1][-1], "enter")
 
     def test_rex_prompt_does_not_press_enter_if_pane_changes_after_paste(self):
         after = self.root / "after.txt"

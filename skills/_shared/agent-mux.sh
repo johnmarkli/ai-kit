@@ -25,7 +25,7 @@
 # Rex has no agent detection. A pane counts as pi only while its terminal title
 # starts with "π" and the process that set that title is still running; pi's live
 # UI at the bottom of the screen then gives working / blocked (dialog) / idle.
-# Anything else is "unknown". Rex's capture can lose scrollback after pi redraws,
+# Anything else is "unknown". `prompt` only types into an empty pi editor. Rex's capture can lose scrollback after pi redraws,
 # so long reports should be written to a file rather than read from the screen.
 set -euo pipefail
 
@@ -84,7 +84,12 @@ rex_pi_running() {
 # byte-wise in non-UTF-8 locales too.
 is_border() { grep -qE '^[[:space:]]*(─){2,}(.*(─){2,})?[[:space:]]*$' <<<"$1"; }
 
-# stdin: screen text; prints working | blocked | idle | unknown
+# stdin: screen text; prints working | blocked | idle | draft | editor | unknown.
+#   idle   = empty editor (borders adjacent once blank lines are dropped)
+#   draft  = idle with unsent text in the editor (status reports it as idle)
+#   editor = pi's lower border is present but nothing more is known
+# With "editor-only" as $1, stop after confirming the lower border: used after
+# pasting, when the editor holds our own text and must not be read as a dialog.
 rex_ui_state() {
   local lines=() l n i lower=-1 upper=-1
   while IFS= read -r l; do [[ "$l" =~ ^[[:space:]]*$ ]] || lines+=("$l"); done
@@ -94,27 +99,40 @@ rex_ui_state() {
     if is_border "${lines[i]}"; then lower=$i; break; fi
   done
   (( lower > 0 )) || { echo unknown; return; }
+  [[ "${1:-}" = editor-only ]] && { echo editor; return; }
   # A dialog replaces the editor; its key help sits directly above the lower border.
   if grep -qiE '↑↓ navigate|enter (to )?select|esc(ape)?/ctrl\+c (to )?cancel' <<<"${lines[lower-1]}"; then
     echo blocked; return
   fi
-  for (( i = lower - 1; i >= 0 && i >= lower - 12; i-- )); do
+  # The upper border may sit far above a long draft, so search the whole screen.
+  for (( i = lower - 1; i >= 0; i-- )); do
     if is_border "${lines[i]}"; then upper=$i; break; fi
   done
   (( upper >= 0 )) || { echo unknown; return; }
   if grep -q 'Working' <<<"${lines[upper]}" ||
-     { (( upper > 0 )) && grep -qE 'Working.*to interrupt\)' <<<"${lines[upper-1]}"; }; then
+     { (( upper > 0 )) && grep -qE \
+         '^[[:space:]]*([^[:space:]]+[[:space:]]+)?Working\.\.\.[[:space:]]*\([^)]*to interrupt\)[[:space:]]*$' \
+         <<<"${lines[upper-1]}"; }; then
     echo working
-  else
+  elif (( upper == lower - 1 )); then
     echo idle
+  else
+    echo draft
   fi
 }
 
-rex_status() {
+# rex_state PANE [editor-only]: raw UI state, or unknown/gone when pi isn't running.
+rex_state() {
   local screen
   screen="$(rex_screen "$1")" || { echo gone; return; }
   rex_pi_running "$1" || { echo unknown; return; }
-  rex_ui_state <<<"$screen"
+  rex_ui_state "${2:-}" <<<"$screen"
+}
+
+rex_status() {
+  local s
+  s="$(rex_state "$1")"
+  case "$s" in draft) echo idle ;; *) echo "$s" ;; esac
 }
 
 cmd_status() {
@@ -252,15 +270,18 @@ case "$sub" in
         fi
         herdr agent prompt "$pane" "$(<"$file")" >/dev/null ;;
       rex)
-        # Best effort: don't type into a shell, a dialog, or a busy agent. Rex can't
-        # make check-and-send atomic, so check again before pressing Enter.
-        s="$(rex_status "$pane")"
+        # Best effort: only type into pi's empty editor, never a shell, a dialog, a
+        # busy agent, or someone's unsent draft. Rex can't make check-and-send
+        # atomic, so check again before pressing Enter.
+        s="$(rex_state "$pane")"
+        [[ "$s" != draft ]] || die "prompt: $pane has unsent text in its editor; inspect it before sending"
         [[ "$s" = idle ]] || die "prompt: $pane is $s, not idle; inspect it before sending"
         # Bracketed paste keeps newlines inside one prompt instead of submitting early.
         { printf '\033[200~'; cat -- "$file"; printf '\033[201~'; } | rexb "$pane" send
         sleep 0.5
-        s="$(rex_status "$pane")"
-        [[ "$s" = idle ]] ||
+        # The editor now holds our text, so only confirm pi and its editor are still there.
+        s="$(rex_state "$pane" editor-only)"
+        [[ "$s" = editor ]] ||
           die "prompt: $pane became $s after pasting; Enter was not pressed, inspect it"
         rexb "$pane" send-key enter
         if [[ -n "$wait_ms" ]]; then
