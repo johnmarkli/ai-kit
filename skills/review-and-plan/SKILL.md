@@ -139,8 +139,10 @@ happened within the window, or the wrapper exits/errors, inspect
 or `unknown` states, and don't answer trust/approval dialogs automatically.
 
 Once the reviewer is confirmed ready, submit **once** using the saved prompt file.
-Under Rex, `prompt` refuses to type unless the pane is `idle`, so a shell or dialog
-never receives the review prompt:
+Under Rex, `prompt` checks that the pane is `idle` before pasting and again before
+pressing Enter, and fails otherwise. This is best effort (Rex can't make it atomic),
+so still inspect the pane first. If `prompt` fails after pasting, the text may sit
+unsent in the editor: read the pane and surface it; don't resubmit blindly:
 
 ```bash
 # Set PANE_ID and PROMPT_FILE from the launcher's returned JSON.
@@ -155,8 +157,8 @@ bash "$MUX" prompt "$PANE_ID" "$PROMPT_FILE" --wait 120000
 - If blocked by approval, a question, or an error, read the UI and surface the
   blocker. Don't answer prompts automatically. An `idle`/`done` state alone isn't
   proof the review succeeded; `unknown` isn't completion either. Under Rex, status is
-read from pi's screen (no native agent detection), so trust the report marker over
-the status.
+inferred from the terminal title and pi's bottom-of-screen UI (no native agent
+detection), so trust the report marker over the status.
 - Read `bash "$MUX" read <pane_id> --lines 1500`.
   Require the final report for **both** passes and its completion marker, not an
   echoed prompt containing the marker. If idle but incomplete, inspect the reason;

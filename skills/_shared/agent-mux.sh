@@ -12,6 +12,8 @@
 #   agent-mux.sh new-session --label L --cwd DIR [--focus] -- CMD...
 #                                               # Rex only: new session running CMD;
 #                                               # prints {workspace_id, pane_id} JSON
+#   agent-mux.sh launch-command --label L --cwd DIR -- CMD...
+#                                               # Rex only: print that new-session command
 #   agent-mux.sh run PANE CMDLINE               # type CMDLINE + Enter into PANE's shell
 #   agent-mux.sh read PANE [--lines N]          # recent unwrapped output (default 600)
 #   agent-mux.sh status PANE                    # idle|working|blocked|done|unknown|gone
@@ -72,20 +74,47 @@ rex_pi_running() {
   pid="$(jq -r '.owner.pid // empty' <<<"$info")"
   [[ "$title" == π* && -n "$pid" ]] || return 1
   args="$(ps -o args= -p "$pid" 2>/dev/null)" || return 1
-  ! grep -qE '^-?([^ ]*/)?(zsh|bash|fish|sh|dash|ksh|tcsh)( -[A-Za-z]+)*[[:space:]]*$' <<<"$args"
+  ! grep -qE '^-?([^ ]*/)?(zsh|bash|fish|sh|dash|ksh|tcsh)( --?[A-Za-z][A-Za-z-]*)*[[:space:]]*$' <<<"$args"
+}
+
+# pi's live UI sits at the very bottom: an upper editor border (labelled
+# "── ⠼ Working ──" while busy, or with a "Working... (esc to interrupt)" line just
+# above it), the editor or a dialog, a lower border, then a short footer. Only those
+# positions are inspected, never transcript text. (─) is grouped so repetition works
+# byte-wise in non-UTF-8 locales too.
+is_border() { grep -qE '^[[:space:]]*(─){2,}(.*(─){2,})?[[:space:]]*$' <<<"$1"; }
+
+# stdin: screen text; prints working | blocked | idle | unknown
+rex_ui_state() {
+  local lines=() l n i lower=-1 upper=-1
+  while IFS= read -r l; do [[ "$l" =~ ^[[:space:]]*$ ]] || lines+=("$l"); done
+  n=${#lines[@]}
+  # The lower border is followed only by pi's footer (a few lines).
+  for (( i = n - 1; i >= 0 && i >= n - 5; i-- )); do
+    if is_border "${lines[i]}"; then lower=$i; break; fi
+  done
+  (( lower > 0 )) || { echo unknown; return; }
+  # A dialog replaces the editor; its key help sits directly above the lower border.
+  if grep -qiE '↑↓ navigate|enter (to )?select|esc(ape)?/ctrl\+c (to )?cancel' <<<"${lines[lower-1]}"; then
+    echo blocked; return
+  fi
+  for (( i = lower - 1; i >= 0 && i >= lower - 12; i-- )); do
+    if is_border "${lines[i]}"; then upper=$i; break; fi
+  done
+  (( upper >= 0 )) || { echo unknown; return; }
+  if grep -q 'Working' <<<"${lines[upper]}" ||
+     { (( upper > 0 )) && grep -qE 'Working.*to interrupt\)' <<<"${lines[upper-1]}"; }; then
+    echo working
+  else
+    echo idle
+  fi
 }
 
 rex_status() {
-  local screen live
+  local screen
   screen="$(rex_screen "$1")" || { echo gone; return; }
   rex_pi_running "$1" || { echo unknown; return; }
-  # Only pi's live UI (editor, dialogs, footer) at the bottom; never transcript text.
-  live="$(grep -v '^[[:space:]]*$' <<<"$screen" | tail -n 10)"
-  # pi shows "Working... (esc to interrupt)", or "── ⠼ Working ──" in the editor border.
-  if grep -qE 'to interrupt\)|─.{0,4}Working' <<<"$live"; then echo working
-  elif grep -qiE '↑↓ navigate|enter (to )?select|esc(ape)?/ctrl\+c (to )?cancel' <<<"$live"; then echo blocked
-  elif grep -qE '^[[:space:]]*─{10,}[[:space:]]*$' <<<"$live"; then echo idle
-  else echo unknown; fi
+  rex_ui_state <<<"$screen"
 }
 
 cmd_status() {
@@ -167,6 +196,23 @@ case "$sub" in
     fi
     jq -n --arg ws "$sid" --arg pane "$pane" '{workspace_id:$ws, pane_id:$pane}' ;;
 
+  launch-command)
+    # Prints the shell command new-session would run, for users to paste on recovery.
+    [[ "$BACKEND" = rex ]] || die "launch-command: Rex only"
+    label="" cwd="$PWD"
+    while [[ $# -gt 0 && "$1" != -- ]]; do
+      case "$1" in
+        --label) label="$2"; shift 2 ;;
+        --cwd) cwd="$2"; shift 2 ;;
+        *) die "launch-command: unknown argument: $1" ;;
+      esac
+    done
+    [[ "${1:-}" = -- ]] && shift
+    [[ -n "$label" && $# -gt 0 ]] || die "launch-command: --label and a command are required"
+    rex_launch "$@"
+    printf -v line '%q ' rex new "$label" -c "$cwd" "${REX_LAUNCH[@]}"
+    echo "${line% }" ;;
+
   run)
     [[ $# -eq 2 ]] || die "run: PANE CMDLINE required"
     case "$BACKEND" in
@@ -206,12 +252,16 @@ case "$sub" in
         fi
         herdr agent prompt "$pane" "$(<"$file")" >/dev/null ;;
       rex)
-        # Never type into a shell, a dialog, or a busy agent.
+        # Best effort: don't type into a shell, a dialog, or a busy agent. Rex can't
+        # make check-and-send atomic, so check again before pressing Enter.
         s="$(rex_status "$pane")"
         [[ "$s" = idle ]] || die "prompt: $pane is $s, not idle; inspect it before sending"
         # Bracketed paste keeps newlines inside one prompt instead of submitting early.
         { printf '\033[200~'; cat -- "$file"; printf '\033[201~'; } | rexb "$pane" send
         sleep 0.5
+        s="$(rex_status "$pane")"
+        [[ "$s" = idle ]] ||
+          die "prompt: $pane became $s after pasting; Enter was not pressed, inspect it"
         rexb "$pane" send-key enter
         if [[ -n "$wait_ms" ]]; then
           # Give the agent up to 20s to pick the prompt up; very fast replies may
@@ -251,6 +301,6 @@ case "$sub" in
         done | jq -sc '.' ;;
     esac ;;
 
-  ""|-h|--help) sed -n '2,27p' "$0" ;;
+  ""|-h|--help) sed -n '2,29p' "$0" ;;
   *) die "unknown command: $sub" ;;
 esac

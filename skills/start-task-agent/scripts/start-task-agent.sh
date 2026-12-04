@@ -87,8 +87,14 @@ REPO_NAME="$(basename "$(dirname "$(git -C "$REPO" rev-parse --path-format=absol
 WT_PATH="${WORKTREE_ROOT:-$HOME/.herdr/worktrees}/$REPO_NAME/${BRANCH//\//-}"
 
 printf -v AGENT_CMD 'run-agent --agent %q --profile %q -- "$(cat %q)"' "$AGENT" "$PROFILE" "$PROMPT_FILE"
-# Rex: start the agent in an existing checkout without recreating it.
-printf -v REX_RECOVER 'rex new %q -c %q -- %s' "$LABEL" "$WT_PATH" "$AGENT_CMD"
+if [ "$BACKEND" = rex ]; then
+  # Rex: start the agent in an existing checkout without recreating it, launched the
+  # same way as new-session (interactive env, shell afterwards); the prompt is read
+  # from its file when the command runs.
+  REX_RECOVER="$(bash "$MUX" launch-command --label "$LABEL" --cwd "$WT_PATH" -- \
+    bash -c 'run-agent --agent "$1" --profile "$2" -- "$(cat "$3")"' start-task-agent \
+    "$AGENT" "$PROFILE" "$PROMPT_FILE")"
+fi
 
 if git -C "$REPO" show-ref --verify --quiet "refs/heads/$BRANCH"; then
   if [ "$BACKEND" = herdr ]; then

@@ -1,5 +1,6 @@
 """Rex launch-failure contract for start-task-agent; stub rex/run-agent, real git."""
 
+import json
 import os
 import subprocess
 import tempfile
@@ -27,15 +28,25 @@ class StartTaskAgentRexTests(unittest.TestCase):
         git("remote", "set-head", "origin", "main", cwd=self.repo)
         bin_dir = root / "bin"
         bin_dir.mkdir()
-        (bin_dir / "run-agent").write_text('#!/bin/sh\necho default\n')
-        (bin_dir / "rex").write_text('#!/bin/sh\necho "rex: server unavailable" >&2\nexit 1\n')
+        # run-agent: list profiles, or record the argv it was launched with.
+        (bin_dir / "run-agent").write_text(
+            '#!/usr/bin/env python3\nimport json, os, sys\n'
+            'if sys.argv[1:] == ["--list-profiles"]: print("default"); sys.exit()\n'
+            'json.dump(sys.argv[1:], open(os.environ["AGENT_LOG"], "w"))\n')
+        # rex: record argv; fail session creation unless REX_OK is set.
+        (bin_dir / "rex").write_text(
+            '#!/usr/bin/env python3\nimport json, os, sys\n'
+            'open(os.environ["REX_LOG"], "a").write(json.dumps(sys.argv[1:]) + "\\n")\n'
+            'if not os.environ.get("REX_OK"):\n'
+            '    sys.stderr.write("rex: server unavailable\\n"); sys.exit(1)\n')
         for name in ("run-agent", "rex"):
             (bin_dir / name).chmod(0o755)
         self.prompt = root / "prompt.md"
-        self.prompt.write_text("do the thing\n")
+        self.prompt.write_text("do the thing\nsecond line with 'quotes' and $HOME\n")
         self.wt_root = root / "worktrees"
         self.env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
-                        REX_BLOCK="block:self", WORKTREE_ROOT=str(self.wt_root))
+                        REX_BLOCK="block:self", WORKTREE_ROOT=str(self.wt_root),
+                        REX_LOG=str(root / "rex.jsonl"), AGENT_LOG=str(root / "agent.json"))
         for key in ("HERDR_ENV", "HERDR_PANE_ID"):
             self.env.pop(key, None)
 
@@ -58,8 +69,21 @@ class StartTaskAgentRexTests(unittest.TestCase):
         retry = self.run_script()
         self.assertNotEqual(retry.returncode, 0)
         self.assertIn("branch already exists", retry.stderr)
-        self.assertIn(f"rex new GET-1\\ demo -c {wt}", retry.stderr)
         self.assertNotIn("herdr worktree open", retry.stderr)
+        recover = retry.stderr.split("start the agent there with: ", 1)[1].rstrip(")\n")
+        self.assertEqual(recover, result.stderr.split("start the agent with: ", 1)[1].strip())
+
+        # The recovery command launches exactly like the normal path...
+        Path(self.env["REX_LOG"]).unlink()
+        subprocess.run(["bash", "-c", recover], env={**self.env, "REX_OK": "1"}, check=True)
+        rex_args = json.loads(Path(self.env["REX_LOG"]).read_text().splitlines()[0])
+        self.assertEqual(rex_args[:5], ["new", "GET-1 demo", "-c", str(wt), "--interactive"])
+        launched = rex_args[rex_args.index("--") + 1 :]
+        # ...and what Rex would run hands run-agent the prompt file's exact contents.
+        subprocess.run(launched, env={**self.env, "SHELL": "/usr/bin/true"}, check=True)
+        agent_args = json.loads(Path(self.env["AGENT_LOG"]).read_text())
+        self.assertEqual(agent_args, ["--agent", "pi", "--profile", "default", "--",
+                                      self.prompt.read_text().rstrip("\n")])
 
 
 if __name__ == "__main__":
