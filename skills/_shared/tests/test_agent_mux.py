@@ -1,0 +1,324 @@
+"""agent-mux contract tests with stub herdr/rex binaries; no live panes or models."""
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+MUX = Path(__file__).resolve().parents[1] / "agent-mux.sh"
+
+FAKE = r"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+name, argv = Path(sys.argv[0]).name, sys.argv[1:]
+# Drop rex targeting flags (-s/-b VALUE) before "--" so checks see the bare command.
+cut = argv.index('--') if '--' in argv else len(argv)
+args, i = [], 0
+while i < cut:
+    if argv[i] in ('-s', '-b'):
+        i += 2
+        continue
+    args.append(argv[i]); i += 1
+args += argv[cut:]
+entry = [name, *argv]
+if name == 'rex' and args and args[0] == 'send' and not sys.stdin.isatty():
+    entry.append({'stdin': sys.stdin.read()})
+with open(os.environ['CALL_LOG'], 'a') as f:
+    f.write(json.dumps(entry) + '\n')
+if name == 'rex':
+    if args[0] == 'send' and os.environ.get('SCREEN_AFTER_SEND'):
+        Path(os.environ['CALL_LOG'] + '.sent').touch()
+    if args[0] == 'capture':
+        screen = os.environ['SCREEN']
+        if Path(os.environ['CALL_LOG'] + '.sent').exists():
+            screen = os.environ['SCREEN_AFTER_SEND']
+        print(Path(screen).read_text(), end='')
+    elif args[:2] == ['do', 'com.superlogical.terminal.title']:
+        print(json.dumps({'title': os.environ.get('TITLE', ''),
+                          'owner': {'pid': int(os.environ['OWNER_PID']), 'name': 'node'}}))
+    elif args[0] == 'new':
+        print(json.dumps({'session_id': 'session:s1',
+                          'initial_windows': [{'block_ids': ['block:b1']}]}))
+elif name == 'herdr':
+    if args[:2] == ['agent', 'get']:
+        print(json.dumps({'result': {'agent': {'agent_status': 'idle'}}}))
+    elif args[:2] in (['agent', 'prompt'], ['agent', 'wait']) and os.environ.get('HERDR_FAIL'):
+        sys.exit(3)
+"""
+
+BORDER = "─" * 32
+FOOTER = "~/repo (main)\n↑1 ↓2 R3 W4  model\n🔌 MCP: 2 servers enabled\n"
+IDLE_UI = f"{BORDER}\n\n{BORDER}\n{FOOTER}"
+# pi's default busy indicator sits just above the editor; some setups label the border.
+WORKING_LOADER_UI = f"⠼ Working... (esc to interrupt)\n{IDLE_UI}"
+WORKING_BORDER_UI = f"── ⠼ Working {'─' * 19}\n\n{BORDER}\n{FOOTER}"
+# Selectors replace the editor; their key help sits directly above the lower border.
+MODEL_DIALOG_UI = ("  (1/63)\n  Model Name: Claude Opus\n"
+                   "  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel\n"
+                   f"{BORDER}\n{FOOTER}")
+CWD_DIALOG_UI = (f"{BORDER}\n Session cwd does not exist: /x\n → Continue in /y\n   Cancel\n"
+                 f" ↑↓ navigate  enter select  escape/ctrl+c cancel\n{BORDER}\n{FOOTER}")
+
+
+class AgentMuxTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="agent-mux-tests-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        for name in ("rex", "herdr"):
+            (bin_dir / name).write_text(FAKE)
+            (bin_dir / name).chmod(0o755)
+        self.log = self.root / "calls.jsonl"
+        self.screen = self.root / "screen.txt"
+        self.screen.write_text(IDLE_UI)
+        self.env = dict(
+            os.environ,
+            PATH=f"{bin_dir}:{os.environ['PATH']}",
+            CALL_LOG=str(self.log),
+            SCREEN=str(self.screen),
+            TITLE="π - repo",
+            OWNER_PID=str(os.getpid()),  # a process that is certainly alive
+            REX_BLOCK="block:self",
+        )
+        for key in ("HERDR_ENV", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID"):
+            self.env.pop(key, None)
+
+    def mux(self, *args, bash="bash", env=None):
+        return subprocess.run([bash, str(MUX), *args], env={**self.env, **(env or {})},
+                              text=True, capture_output=True, check=False)
+
+    def calls(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def dead_pid(self):
+        child = subprocess.Popen(["true"])
+        child.wait()
+        return child.pid
+
+    # --- Rex status -------------------------------------------------------
+
+    def status(self):
+        result = self.mux("status", "block:b1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def test_rex_idle_when_pi_owns_the_title(self):
+        self.assertEqual(self.status(), "idle")
+
+    def test_rex_unknown_after_pi_exits_despite_stale_title_and_ui(self):
+        # zsh may not reset the title; pi's last frame stays above the shell prompt.
+        self.env["OWNER_PID"] = str(self.dead_pid())
+        self.screen.write_text(IDLE_UI + "\n/tmp\n➜\n")
+        self.assertEqual(self.status(), "unknown")
+
+    def test_rex_unknown_when_title_owner_became_a_shell(self):
+        # A launch wrapper exec'd "$SHELL -il" under the pid that owned pi's title.
+        for argv in (["bash"], ["bash", "-i"], ["bash", "--login", "-i"], ["sh", "--login"]):
+            shell = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+            try:
+                self.env["OWNER_PID"] = str(shell.pid)
+                self.assertEqual(self.status(), "unknown", argv)
+            finally:
+                shell.stdin.close()
+                shell.kill()
+                shell.wait()
+
+    def test_rex_agent_owners_still_count(self):
+        # run-agent is a bash script: its owner args are not a bare shell.
+        agent = subprocess.Popen(["bash", "-c", "sleep 30", "run-agent"])
+        try:
+            self.env["OWNER_PID"] = str(agent.pid)
+            self.assertEqual(self.status(), "idle")
+        finally:
+            agent.kill()
+            agent.wait()
+
+    def test_rex_unknown_when_title_is_not_pi(self):
+        self.env["TITLE"] = "zsh"
+        self.assertEqual(self.status(), "unknown")
+
+    def assert_screen(self, screen, expected):
+        self.screen.write_text(screen)
+        self.assertEqual(self.status(), expected, screen)
+
+    def test_rex_working_indicators(self):
+        self.assert_screen(WORKING_LOADER_UI, "working")
+        self.assert_screen(WORKING_BORDER_UI, "working")
+
+    def test_rex_blocked_by_dialogs(self):
+        self.assert_screen(MODEL_DIALOG_UI, "blocked")
+        self.assert_screen(CWD_DIALOG_UI, "blocked")
+
+    def test_rex_transcript_right_above_editor_is_not_ui(self):
+        # The last reply ends directly above the editor's upper border.
+        for text in ("Press Enter to select it.", "↑↓ navigate  enter select",
+                     "The footer says (esc to interrupt) while busy.",
+                     "Escape/Ctrl+C to cancel"):
+            self.assert_screen(f"Earlier reply line.\n{text}\n{IDLE_UI}", "idle")
+
+    def test_rex_draft_in_editor_is_still_idle(self):
+        self.assert_screen(f"{BORDER}\ndraft line one\ndraft line two\n{BORDER}\n{FOOTER}", "idle")
+        # A long draft pushes the upper border far above the lower one.
+        long_draft = "".join(f"draft line {i}\n" for i in range(30))
+        self.assert_screen(f"Earlier reply.\n{BORDER}\n{long_draft}{BORDER}\n{FOOTER}", "idle")
+
+    def test_rex_loader_rule_needs_the_indicator_line(self):
+        prose = "We were Working... (esc to interrupt) earlier, see above."
+        self.assert_screen(f"{prose}\n{IDLE_UI}", "idle")
+        self.assert_screen(f"Working... (esc to interrupt)\n{IDLE_UI}", "working")
+
+    def test_rex_empty_capture_is_unknown(self):
+        self.assert_screen("", "unknown")
+        self.assert_screen("\n\n   \n", "unknown")
+
+    def test_rex_states_in_c_locale(self):
+        # Border detection must not depend on a UTF-8 locale.
+        for screen, expected in ((IDLE_UI, "idle"), (WORKING_BORDER_UI, "working"),
+                                 (MODEL_DIALOG_UI, "blocked")):
+            self.screen.write_text(screen)
+            result = self.mux("status", "block:b1", env={"LC_ALL": "C", "LANG": "C"})
+            self.assertEqual(result.stdout.strip(), expected, screen)
+
+    @unittest.skipUnless(
+        Path("/bin/bash").exists()
+        and subprocess.run(["/bin/bash", "-c", "((BASH_VERSINFO[0] < 4))"]).returncode == 0,
+        "needs bash 3.x at /bin/bash (macOS)")
+    def test_rex_bash_3_compatibility(self):
+        for screen, expected in ((IDLE_UI, "idle"), ("", "unknown"), (MODEL_DIALOG_UI, "blocked")):
+            self.screen.write_text(screen)
+            result = self.mux("status", "block:b1", bash="/bin/bash")
+            self.assertEqual((result.returncode, result.stdout.strip()), (0, expected),
+                             result.stderr)
+
+    def test_rex_unknown_without_pi_editor(self):
+        self.assert_screen("Earlier output\n/tmp\n➜\n", "unknown")
+        self.assert_screen(f"{BORDER}\n{FOOTER}" + "shell line\n" * 4, "unknown")
+
+    # --- Rex prompt -------------------------------------------------------
+
+    def write_prompt(self):
+        prompt = self.root / "prompt.md"
+        prompt.write_text("line one\nline two\n")
+        return prompt
+
+    def test_rex_prompt_refuses_unless_idle(self):
+        self.env["TITLE"] = "zsh"
+        result = self.mux("prompt", "block:b1", str(self.write_prompt()))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not idle", result.stderr)
+        self.assertFalse(any(c[:2] in (["rex", "send"], ["rex", "send-key"]) for c in self.calls()))
+
+    def test_rex_prompt_refuses_to_append_to_an_existing_draft(self):
+        self.screen.write_text(f"{BORDER}\nleft over from a failed attempt\n{BORDER}\n{FOOTER}")
+        result = self.mux("prompt", "block:b1", str(self.write_prompt()))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unsent text", result.stderr)
+        self.assertFalse(any(c[1] in ("send", "send-key") for c in self.calls()))
+
+    def test_rex_prompt_submits_whatever_the_pasted_text_looks_like(self):
+        after = self.root / "after.txt"
+        for editor in ("line one\nPress Enter to select an option",   # shown in full
+                       "".join(f"line {i}\n" for i in range(20)),     # long, upper border far up
+                       "[paste #1 +16 lines]"):                        # pi collapses big pastes
+            with self.subTest(editor=editor[:20]):
+                for extra in (self.log, Path(f"{self.log}.sent")):
+                    extra.unlink(missing_ok=True)
+                after.write_text(f"{BORDER}\n{editor}\n{BORDER}\n{FOOTER}")
+                self.env["SCREEN_AFTER_SEND"] = str(after)
+                result = self.mux("prompt", "block:b1", str(self.write_prompt()))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.calls()[-1][-1], "enter")
+
+    def test_rex_prompt_does_not_press_enter_if_pane_changes_after_paste(self):
+        after = self.root / "after.txt"
+        after.write_text("pi exited\n/tmp\n➜\n")
+        self.env["SCREEN_AFTER_SEND"] = str(after)
+        result = self.mux("prompt", "block:b1", str(self.write_prompt()))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Enter was not pressed", result.stderr)
+        self.assertEqual(sum(c[:2] == ["rex", "send"] for c in self.calls()), 1)
+        self.assertFalse(any(c[1] == "send-key" for c in self.calls()))
+
+    def test_rex_prompt_sends_one_bracketed_paste_then_enter(self):
+        result = self.mux("prompt", "block:b1", str(self.write_prompt()))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sends = [c for c in self.calls() if c[1] in ("send", "send-key")]
+        self.assertEqual(len(sends), 2)
+        self.assertEqual(sends[0][-1], {"stdin": "\x1b[200~line one\nline two\n\x1b[201~"})
+        self.assertEqual(sends[1][1], "send-key")
+        self.assertEqual(sends[1][-1], "enter")
+        for call in sends:
+            self.assertEqual(call[call.index("-b") + 1], "block:b1")
+
+    # --- Rex launch -------------------------------------------------------
+
+    def test_rex_launch_preserves_exact_argv(self):
+        out = self.root / "argv.json"
+        tricky = "multi\nline $HOME `x` 'single' \"double\" $'ansi' ; exit 9"
+        result = self.mux("new-session", "--label", "L", "--cwd", str(self.root), "--",
+                          "python3", "-c",
+                          "import json,sys; json.dump(sys.argv[1:], open(sys.argv[1], 'w'))",
+                          str(out), tricky)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"workspace_id": "session:s1",
+                                                     "pane_id": "block:b1"})
+        new = next(c for c in self.calls() if c[:2] == ["rex", "new"])
+        self.assertIn("--interactive", new)
+        launched = new[new.index("--") + 1 :]
+        self.assertNotIn("-s", launched[:4])
+        self.assertNotIn("-b", launched[:4])
+        # Run what Rex would run; SHELL=true so the trailing interactive shell exits.
+        subprocess.run(launched, env={**self.env, "SHELL": "/usr/bin/true"}, check=True)
+        self.assertEqual(json.loads(out.read_text()), [str(out), tricky])
+
+    def test_launch_command_reproduces_new_session_argv(self):
+        cwd = self.root / "dir with spaces"
+        cmd = ["python3", "-c", "import sys; print(sys.argv)", "multi\nline 'q' \"d\" $HOME"]
+        printed = self.mux("launch-command", "--label", "GET-1 demo", "--cwd", str(cwd), "--", *cmd)
+        self.assertEqual(printed.returncode, 0, printed.stderr)
+        self.mux("new-session", "--label", "GET-1 demo", "--cwd", str(cwd), "--", *cmd)
+        new = next(c for c in self.calls() if c[:2] == ["rex", "new"])
+        # Running the printed line in a shell must hand rex the same argv new-session used.
+        self.log.unlink()
+        subprocess.run(["bash", "-c", printed.stdout], env=self.env, check=True,
+                       capture_output=True)
+        self.assertEqual(self.calls()[0], [a for a in new if a != "--json"])
+
+    # --- herdr parity -----------------------------------------------------
+
+    def use_herdr(self):
+        self.env.pop("REX_BLOCK")
+        self.env.update(HERDR_ENV="1", HERDR_PANE_ID="w1:p1")
+
+    def test_herdr_prompt_wait_failure_is_not_success(self):
+        self.use_herdr()
+        self.env["HERDR_FAIL"] = "1"
+        result = self.mux("prompt", "w1:p2", str(self.write_prompt()), "--wait", "5000")
+        self.assertEqual(result.returncode, 3)
+        self.assertEqual(result.stdout.strip(), "idle")  # observed status, reported separately
+        prompt = next(c for c in self.calls() if c[:3] == ["herdr", "agent", "prompt"])
+        self.assertEqual(prompt[3:], ["w1:p2", "line one\nline two", "--wait", "--timeout", "5000"])
+
+    def test_herdr_wait_failure_is_not_success(self):
+        self.use_herdr()
+        self.env["HERDR_FAIL"] = "1"
+        result = self.mux("wait", "w1:p2", "--timeout", "5000")
+        self.assertEqual(result.returncode, 3)
+        self.assertEqual(result.stdout.strip(), "idle")
+
+    def test_refuses_outside_herdr_and_rex(self):
+        self.env.pop("REX_BLOCK")
+        result = self.mux("backend")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not running inside herdr", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

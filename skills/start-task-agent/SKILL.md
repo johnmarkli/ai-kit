@@ -1,6 +1,6 @@
 ---
 name: start-task-agent
-description: Hand a task off to a fresh agent in its own git worktree + herdr workspace, launched via `run-agent --profile <p>` and seeded with a written context/plan prompt. Use when the user says "spin up an agent for this", "start an agent on GET-1234", "new worktree and workspace for this ticket", "hand this off to another agent", or asks to kick off a ticket in parallel. Requires running inside herdr (HERDR_ENV=1).
+description: Hand a task off to a fresh agent in its own git worktree + herdr workspace or Rex session, launched via `run-agent --profile <p>` and seeded with a written context/plan prompt. Use when the user says "spin up an agent for this", "start an agent on GET-1234", "new worktree and workspace for this ticket", "hand this off to another agent", or asks to kick off a ticket in parallel. Requires running inside herdr (HERDR_ENV=1) or Rex (REX_BLOCK).
 ---
 
 # Start Task Agent
@@ -8,13 +8,14 @@ description: Hand a task off to a fresh agent in its own git worktree + herdr wo
 This skill turns a task into an isolated, running agent session:
 
 - a new branch and git worktree based on the latest remote default branch
-- a herdr workspace for that worktree
+- a herdr workspace (or Rex session) for that worktree
 - `run-agent --profile <p>` launched in the workspace's pane with a prompt file you write
 
 The mechanical part is `scripts/start-task-agent.sh`, next to this file. Your job is the **prompt**: the new agent starts cold, so good context decides the outcome.
 
 ## 0. Preconditions
-- `test "${HERDR_ENV:-}" = 1`. If you aren't in herdr, say so and stop.
+- `bash ~/dev/ai-kit/skills/_shared/agent-mux.sh backend` must print `herdr` or `rex`.
+  If it fails, say you aren't in herdr or Rex, and stop. Below, `MUX` is that script.
 - The user explicitly asked for a separate worktree, workspace, or agent. Don't use this skill for ordinary in-place work.
 
 ## 1. Pin down the task
@@ -22,7 +23,7 @@ The mechanical part is `scripts/start-task-agent.sh`, next to this file. Your jo
 - **Profile:** use the user's choice, or pick from `run-agent --list-profiles` by matching the repo (e.g. `~/indigo/*` → `indigo`). If it's unclear, ask.
 - **Source material:** fetch the ticket in full (Linear `linear_get_issue`, `gh issue view`, Slack thread, etc.). Include the comments, not just the title.
 - **Branch name:** follow the repo convention. For a Linear ticket, use its `branchName`, or a shorter `<user>/<ticket-lower>-<slug>`. Check that it doesn't already exist.
-- **Workspace label:** `<TICKET-ID> <3-5 word desc>`, e.g. `GET-4050 fix appt dedupe`. This is the herdr workspace name, so keep it short (≤ ~40 chars), lowercase the description, and keep the ticket ID uppercase. With no ticket, use just the short description.
+- **Workspace label:** `<TICKET-ID> <3-5 word desc>`, e.g. `GET-4050 fix appt dedupe`. This is the herdr workspace / Rex session name, so keep it short (≤ ~40 chars), lowercase the description, and keep the ticket ID uppercase. With no ticket, use just the short description.
 
 ## 2. Write the prompt file
 Write it to `/tmp/<branch-with-slashes-as-dashes>/prompt.md`. Use this template and keep it tight:
@@ -67,20 +68,29 @@ Options:
 - `--dry-run` (print what would run, including the resolved label)
 - `--label` is optional: it defaults to a name built from the branch (`johnli/get-4050-fix-appt-dedupe` → `GET-4050 fix appt dedupe`). Pass it explicitly when the branch slug reads badly.
 
-The script prints JSON with `workspace_id`, `label`, `pane_id`, `worktree`, `branch`, and `base_sha`.
+The script prints JSON with `backend`, `workspace_id`, `label`, `pane_id`, `worktree`, `branch`, and `base_sha`.
+
+Under herdr, `herdr worktree create` makes the worktree. Under Rex, the script runs
+`git worktree add` into the same layout herdr uses
+(`~/.herdr/worktrees/<repo>/<branch with / as ->`), then opens a Rex session there.
 
 ## 4. Check startup
 ```bash
-sleep 10; herdr pane read <pane_id> | tail -c 1500
+sleep 10; bash "$MUX" read <pane_id> --lines 40
 ```
 - **Trust prompt** (pi's "Trust project folder?" on a new worktree path): **don't answer it yourself.** Tell the user the options and let them choose:
   - Trust this folder
   - Trust parent `~/.herdr/worktrees/<repo>`, which covers future worktrees
   - Trust for this session only
 
-  If they pick one, send it with `herdr pane send-keys <pane_id> ...`, using arrow keys + Enter.
+  If they pick one, read the pane first (`bash "$MUX" read <pane_id> --lines 20`) to see
+  which option is highlighted. Send only the arrow keys needed to reach their choice
+  (e.g. `bash "$MUX" keys <pane_id> down`), read again to confirm the highlight, then
+  `bash "$MUX" keys <pane_id> enter`.
 - **Agent working** (status line visible, tool calls running): done.
-- **Error / shell prompt back:** read the output, fix it, and relaunch with `herdr pane run <pane_id> '<cmd>'`.
+- **Error / shell prompt back:** read the output, fix it, and relaunch with `bash "$MUX" run <pane_id> '<cmd>'`.
+- **Rex launch failed:** the script keeps the worktree and prints a recovery command.
+  Check `rex ls` for the session first; don't recreate the worktree or delete it.
 
 ## 5. Report
 Briefly give the user:
@@ -88,4 +98,4 @@ Briefly give the user:
 - a one-line summary of what the agent was told, including the checkpoint where it stops for approval
 
 ## Cleanup (when the user asks)
-`herdr workspace close <ws>`, then `git -C <repo> worktree remove <path>` and, if the work isn't merged, keep the branch unless the user says to delete it.
+herdr: `herdr workspace close <ws>`; Rex: `rex kill <ws>`. Then `git -C <repo> worktree remove <path>` and, if the work isn't merged, keep the branch unless the user says to delete it.

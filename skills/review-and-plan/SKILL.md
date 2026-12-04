@@ -1,6 +1,6 @@
 ---
 name: review-and-plan
-description: Open a pi reviewer using openai/gpt-6.2-sol in a herdr pane to the left, fork the current pi conversation, run correctness and concision reviews of the current PR, wait for both passes, then verify findings and plan a response without implementing. Use when asked to launch a peer review and plan fixes, or review and simplify the current PR with another agent. Requires pi inside herdr.
+description: Open a pi reviewer using openai/gpt-6.2-sol in a herdr or Rex pane to the left, fork the current pi conversation, run correctness and concision reviews of the current PR, wait for both passes, then verify findings and plan a response without implementing. Use when asked to launch a peer review and plan fixes, or review and simplify the current PR with another agent. Requires pi inside herdr or Rex.
 ---
 
 # Review and Plan
@@ -13,13 +13,17 @@ Read `../code-review/SKILL.md`, `../concision-review/SKILL.md`, and
 `../plan-review-response/SKILL.md`. Resolve all paths relative to this skill's
 directory, not a hardcoded checkout location.
 
+Pane control goes through `MUX=<skill-dir>/../_shared/agent-mux.sh`, which works
+under herdr and Rex (`bash "$MUX" backend` says which). Use its commands rather than
+calling `herdr` or `rex` directly.
+
 ## 1. Establish the snapshot
 
-- Require `HERDR_ENV=1`, `HERDR_PANE_ID`, and a readable `PI_SESSION_FILE` from a
-  pi `bash` tool call. If unavailable (including an ephemeral session), explain and
-  stop. Never choose the newest session or use `--continue`/`--resume`.
-- Read `herdr --skill` and the installed command help as needed. Check
-  `herdr status` before relying on server features. Don't upgrade/restart herdr.
+- Require `bash "$MUX" backend` to succeed (herdr: `HERDR_ENV=1` + `HERDR_PANE_ID`;
+  Rex: `REX_BLOCK`) and a readable `PI_SESSION_FILE` from a pi `bash` tool call. If
+  unavailable (including an ephemeral session), explain and stop. Never choose the
+  newest session or use `--continue`/`--resume`.
+- Don't upgrade or restart herdr or the Rex server.
 - In the current repo, inspect remotes, `git status --short`, and full HEAD SHA.
   Resolve the current PR with `gh pr view --json number,url,title,baseRefName,headRefName,headRefOid`.
   Use `glab` for a GitLab MR. Verify local HEAD belongs to the intended review;
@@ -100,8 +104,9 @@ bash <skill-dir>/scripts/start-review.sh \
 ```
 
 It checks model availability before creating a pane, snapshots the **exact**
-`PI_SESSION_FILE`, splits right with `--no-focus`, swaps the new pane to the left,
-and queues this wrapper command through `herdr pane run`:
+`PI_SESSION_FILE`, and opens a pane to the left without changing focus (herdr:
+split right, then swap; Rex: `rex split --split=left`). It runs this wrapper command
+in that pane's shell:
 
 ```bash
 run-agent --profile indigo --agent pi --no-update -- "" -- \
@@ -114,46 +119,54 @@ review startup. Requires `run-agent` on PATH and its dependencies (including `yq
 It creates no workspace, worktree, or branch. It deliberately does **not** submit
 or wait: those are visible agent steps below.
 
-Save the returned JSON: `pane_id`, `parent_pane_id`, `profile`, `launch_status`,
-`run_dir`, and `prompt_file`. `launch_status: queued` only acknowledges the shell
-command, not successful startup. Use the explicit pane ID for all agent commands;
-`agent: pi` is a kind, not a unique herdr agent name. Never heuristically select
+Save the returned JSON: `pane_id`, `parent_pane_id`, `backend`, `profile`,
+`launch_status`, `run_dir`, and `prompt_file`. `launch_status: queued` only
+acknowledges the shell command, not successful startup. Use the explicit pane ID for
+all agent commands; `agent: pi` is a kind, not a unique agent name. Never heuristically select
 another reviewer. Inspect layout if placement or focus is uncertain.
 
 On startup failure, the helper prints the retained run directory and pane ID when
-available. Inspect `herdr agent get <pane>` and `herdr agent read <pane>` (or
-`herdr pane read <pane>` if no agent was detected). Don't blindly rerun the helper,
+available. Inspect `bash "$MUX" status <pane>` and `bash "$MUX" read <pane>`. Don't blindly rerun the helper,
 close the pane, answer dialogs, change models, or grant repository trust.
 
 ## 4. Submit, wait, read
 
-First poll `herdr agent get <pane_id>` (e.g. every second, up to 30 seconds) until
-herdr detects `agent: pi` with `agent_status: idle` or `done`. Inspect terminal
-output to confirm the input prompt, not a dialog. Unlike `herdr agent start`,
-`pane run` does not wait for readiness. If detection hasn't succeeded within that
-window, or the wrapper exits/errors, inspect `herdr pane read <pane_id>` and
-surface the blocker; don't blindly relaunch. Don't submit to `working`, `blocked`,
+First poll `bash "$MUX" status <pane_id>` (e.g. every second, up to 30 seconds)
+until it reports `idle` or `done`. Inspect terminal output to confirm the input
+prompt, not a dialog. The launcher does not wait for readiness. If that hasn't
+happened within the window, or the wrapper exits/errors, inspect
+`bash "$MUX" read <pane_id>` and surface the blocker; don't blindly relaunch. Don't submit to `working`, `blocked`,
 or `unknown` states, and don't answer trust/approval dialogs automatically.
 
-Once the reviewer is confirmed ready, submit **once** using the saved prompt file:
+Once the reviewer is confirmed ready, submit **once** using the saved prompt file.
+Under Rex, `prompt` only pastes into pi's empty editor (it refuses a shell, a dialog,
+a busy agent, or unsent text already in the editor), then confirms pi and its editor
+are still there before pressing Enter, and fails otherwise. This is best effort (Rex can't make it atomic),
+so still inspect the pane first. If `prompt` fails after pasting, the text may sit
+unsent in the editor: read the pane and surface it; don't resubmit blindly:
 
 ```bash
 # Set PANE_ID and PROMPT_FILE from the launcher's returned JSON.
-herdr agent prompt "$PANE_ID" "$(<"$PROMPT_FILE")" --wait --timeout 120000
+bash "$MUX" prompt "$PANE_ID" "$PROMPT_FILE" --wait 120000
 ```
 
 - A timeout/stalled response isn't proof of failed delivery. Inspect state/output
   before deciding anything; never blindly submit again.
 - If still working, continue bounded waits with
-  `herdr agent wait <pane_id> --timeout 120000`. Keep waiting for both passes;
+  `bash "$MUX" wait <pane_id> --timeout 120000` (prints the resulting status). Keep waiting for both passes;
   don't stop after the correctness report or plan from partial output.
 - If blocked by approval, a question, or an error, read the UI and surface the
   blocker. Don't answer prompts automatically. An `idle`/`done` state alone isn't
-  proof the review succeeded; `unknown` isn't completion either.
-- Read `herdr agent read <pane_id> --source recent-unwrapped --lines 1500`.
+  proof the review succeeded; `unknown` isn't completion either. Under Rex, status is
+inferred from the terminal title and pi's bottom-of-screen UI (no native agent
+detection), so trust the report marker over the status.
+- Read `bash "$MUX" read <pane_id> --lines 1500`.
   Require the final report for **both** passes and its completion marker, not an
   echoed prompt containing the marker. If idle but incomplete, inspect the reason;
   ask for the missing pass only when safe, not by repeating the original task.
+- Under Rex, `read` returns only what Rex still holds, and pi's redraws (e.g. after
+  compaction) can drop earlier scrollback. If the report doesn't start with its
+  Snapshot section, use the file fallback below; this is expected, not a failure.
 - If the completed report cannot be recovered from scrollback, ask this reviewer
   to write the full combined report to `<run_dir>/review.md` and reply with the
   path. Wait and read that file. Don't fabricate missing findings.
