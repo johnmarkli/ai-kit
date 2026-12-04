@@ -39,6 +39,10 @@ Prioritize these opportunities:
   forwarding dependencies through unnecessary wrappers, repeated conversions.
 - **Speculative generality:** generic dispatch, attribute forwarding, configuration
   tables, or extension points with no current need. Prefer the existing explicit path.
+  This targets new *machinery*, not naming: broadly scoped names and reusing an
+  existing unit are fine.
+- **Reinvented units:** a new helper/component/model that duplicates an existing one.
+  Reusing or extending the existing unit is usually the bigger reduction.
 - **Removable machinery:** helpers or tests that exist solely to support an
   unnecessary abstraction. Remove its scaffolding only if the abstraction can go.
 - **Scope expansion:** unrelated cleanup that increases review burden without

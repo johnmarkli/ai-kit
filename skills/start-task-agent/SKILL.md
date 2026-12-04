@@ -51,9 +51,19 @@ Start by pulling the full ticket (<how: linear tools / gh issue view ...>). Summ
 5. Open a PR (<skill/title convention>). Don't merge.
 ```
 
+For the `indigo` profile, replace steps 4–5 with: "4. Validate with fast, scoped checks
+only; leave slow suites to CI. 5. Open a non-draft PR assigned to me, then run
+`/skill:review-and-plan`; present the plan plus any CI failures and wait for approval.
+Don't merge." Details live in **Personal workflow** in `agents/AGENTS.org.indigo.md`;
+reference it rather than restating slow-check lists.
+
 Don't put secrets or PHI in the file. Refer to IDs, not patient data.
 
 ## 3. Launch
+The script passes the prompt by reference (`@<file>` for pi/omp), never inline: inlined
+text ends up in the agent's command line, where a stray `pkill -f <word>` from any
+workspace can kill the session. Keep the prompt file until the agent has started.
+
 ```bash
 ~/dev/ai-kit/skills/start-task-agent/scripts/start-task-agent.sh \
   --repo "$REPO" --branch "$BRANCH" --label "<TICKET-ID> <short desc>" \
@@ -88,4 +98,6 @@ Briefly give the user:
 - a one-line summary of what the agent was told, including the checkpoint where it stops for approval
 
 ## Cleanup (when the user asks)
-`herdr workspace close <ws>`, then `git -C <repo> worktree remove <path>` and, if the work isn't merged, keep the branch unless the user says to delete it.
+Use `../close-workspace/SKILL.md`: it refuses while work is outstanding, then removes
+the worktree and branch (kept while the PR is open) and closes the workspace. Temp
+dirs are listed, not deleted.

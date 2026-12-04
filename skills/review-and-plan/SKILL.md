@@ -1,6 +1,6 @@
 ---
 name: review-and-plan
-description: Open a pi reviewer using openai/gpt-6.2-sol in a herdr pane to the left, fork the current pi conversation, run correctness and concision reviews of the current PR, wait for both passes, then verify findings and plan a response without implementing. Use when asked to launch a peer review and plan fixes, or review and simplify the current PR with another agent. Requires pi inside herdr.
+description: Reuse this workspace's existing reviewer pane, or open a pi reviewer using openai/gpt-6.2-sol in a herdr pane to the left by forking the current pi conversation; run correctness and concision reviews of the current PR, wait for both passes, then verify findings and plan a response without implementing. Use when asked to launch a peer review and plan fixes, or review and simplify the current PR with another agent. Requires pi inside herdr.
 ---
 
 # Review and Plan
@@ -15,9 +15,10 @@ directory, not a hardcoded checkout location.
 
 ## 1. Establish the snapshot
 
-- Require `HERDR_ENV=1`, `HERDR_PANE_ID`, and a readable `PI_SESSION_FILE` from a
-  pi `bash` tool call. If unavailable (including an ephemeral session), explain and
-  stop. Never choose the newest session or use `--continue`/`--resume`.
+- Require `HERDR_ENV=1` and `HERDR_PANE_ID`. Launching a *new* reviewer also needs a
+  readable `PI_SESSION_FILE` from a pi `bash` tool call; if it's unavailable
+  (including an ephemeral session), explain and stop. Never choose the newest
+  session or use `--continue`/`--resume`.
 - Read `herdr --skill` and the installed command help as needed. Check
   `herdr status` before relying on server features. Don't upgrade/restart herdr.
 - In the current repo, inspect remotes, `git status --short`, and full HEAD SHA.
@@ -36,7 +37,38 @@ directory, not a hardcoded checkout location.
 - While the review runs, don't edit code or move HEAD in this shared worktree.
   Re-check for external changes before trusting the completed review.
 
-## 2. Prepare the handoff
+## 2. Reuse an existing reviewer
+
+Before launching, look for a reviewer already open in this workspace for this repo.
+Reuse it rather than opening another pane, unless the user asks for a fresh one:
+
+```bash
+bash <skill-dir>/scripts/find-reviewer.sh   # read-only; run from the repo root
+```
+
+It matches only panes labelled `review-and-plan <run-id>` by `start-review.sh`, with
+the same cwd and pi running. Unlabelled panes are never adopted heuristically. The
+run dir may be gone (`/tmp` is cleared at boot while herdr restores panes); then
+`last_review` is null. Act on `status`:
+
+- **`reusable`** (idle/done): skip the snapshot fork and launch (section 4). Create
+  a handoff dir (section 3) and write only `prompt.md`; there's no `context.md`, since
+  the reviewer keeps its original context. The reviewer only knows the conversation
+  up to its fork plus its earlier reviews, so make the prompt self-contained:
+  - **Same PR and `last_review.head` known:** a re-review following
+    `../re-review/SKILL.md` from `last_review.head` to the current HEAD. Restate what
+    changed per earlier finding ID and any new intent or decisions since.
+  - **Different PR, or no `last_review`:** a full review in the section 3 format,
+    stating the new scope and that earlier reviews in its history are background only.
+  - Keep the same constraints, report format, report file, and completion marker.
+  Then continue at section 5 with `pane_id` from the JSON. Skip the readiness poll;
+  re-check `herdr agent get` shows `idle`/`done` right before submitting.
+- **`busy`** (working/blocked/unknown): don't submit, launch, or answer its dialogs.
+  Tell the user which pane is busy and ask whether to wait or launch a fresh reviewer.
+- **`none`**: launch a new reviewer (sections 3–4). If `stopped_panes` lists labelled
+  panes where pi has exited, mention them; don't restart or close them.
+
+## 3. Prepare the handoff
 
 Use the same checked per-user root as the launcher before writing private context:
 
@@ -76,20 +108,28 @@ no git mutations or published comments, no recursive `review-and-plan` invocatio
   simplifications preserve behavior and protect useful safeguards/coverage.
 - Produce one final report, without stopping to await approval between passes:
   - Snapshot: PR/base/head, local-change scope, drift if any.
-  - Summary and correctness findings **C1, C2, ...** with severity, file/lines,
-    evidence, impact, and suggested fix.
+  - Summary (incl. scope and what it deliberately doesn't cover) and correctness
+    findings **C1, C2, ...** with severity, file/lines, evidence, impact, and
+    suggested fix. Concrete design defects from code-review's design-and-judgment
+    step are C findings.
+  - Review points **H1, H2, ...**: genuine judgment calls for a human, with options
+    and a recommendation.
+  - Verification (checks run vs left to CI vs unverified, plus test gaps), pattern
+    changes, risk/blast radius, and overlaps with in-flight work, per code-review's
+    output format.
   - Worthwhile optional simplifications **S1, S2, ...** with location, reduction,
     why safe (traced callers/contracts), and focused validation.
-  - Test gaps, checks actually run vs suggested, and merge recommendation based
-    on correctness (not optional cleanup).
+  - Merge recommendation based on correctness (not optional cleanup).
   - **What I would preserve.**
   - Say explicitly when either pass finds nothing. No finding quotas or style nits.
   - End with the literal marker **REVIEW_AND_PLAN_COMPLETE** only after both passes.
 
 The fork contains the parent's private conversation; keep it local. The prompt must
-not ask for file output initially; use terminal output first.
+ask the reviewer to print the final report **and** write it verbatim to
+`<handoff-dir>/review.md` (absolute path) with the same completion marker: herdr
+scrollback from a narrow pane is often unreadable.
 
-## 3. Launch on the left
+## 4. Launch on the left (only when no reviewer was reused)
 
 Run the bundled helper from the target repo (substitute absolute handoff paths):
 
@@ -101,7 +141,8 @@ bash <skill-dir>/scripts/start-review.sh \
 
 It checks model availability before creating a pane, snapshots the **exact**
 `PI_SESSION_FILE`, splits right with `--no-focus`, swaps the new pane to the left,
-and queues this wrapper command through `herdr pane run`:
+labels it `review-and-plan <run-id>` (its identity for reuse; `reviewer.json` in the
+run dir records it), and queues this wrapper command through `herdr pane run`:
 
 ```bash
 run-agent --profile indigo --agent pi --no-update -- "" -- \
@@ -117,15 +158,16 @@ or wait: those are visible agent steps below.
 Save the returned JSON: `pane_id`, `parent_pane_id`, `profile`, `launch_status`,
 `run_dir`, and `prompt_file`. `launch_status: queued` only acknowledges the shell
 command, not successful startup. Use the explicit pane ID for all agent commands;
-`agent: pi` is a kind, not a unique herdr agent name. Never heuristically select
-another reviewer. Inspect layout if placement or focus is uncertain.
+`agent: pi` is a kind, not a unique herdr agent name. Select existing reviewers only
+through `find-reviewer.sh`, never heuristically. Inspect layout if placement or
+focus is uncertain.
 
 On startup failure, the helper prints the retained run directory and pane ID when
 available. Inspect `herdr agent get <pane>` and `herdr agent read <pane>` (or
 `herdr pane read <pane>` if no agent was detected). Don't blindly rerun the helper,
 close the pane, answer dialogs, change models, or grant repository trust.
 
-## 4. Submit, wait, read
+## 5. Submit, wait, read
 
 First poll `herdr agent get <pane_id>` (e.g. every second, up to 30 seconds) until
 herdr detects `agent: pi` with `agent_status: idle` or `done`. Inspect terminal
@@ -138,9 +180,20 @@ or `unknown` states, and don't answer trust/approval dialogs automatically.
 Once the reviewer is confirmed ready, submit **once** using the saved prompt file:
 
 ```bash
-# Set PANE_ID and PROMPT_FILE from the launcher's returned JSON.
+# New reviewer: PANE_ID/RUN_DIR/PROMPT_FILE from the launcher's JSON.
+# Reused reviewer: PANE_ID/RUN_DIR from find-reviewer.sh; PROMPT_FILE=<handoff-dir>/prompt.md.
 herdr agent prompt "$PANE_ID" "$(<"$PROMPT_FILE")" --wait --timeout 120000
+# Record the request so the next run can re-review from this head.
+mkdir -p -m 700 "$RUN_DIR"   # may have been wiped at boot
+jq -nc --arg pr "<pr-url>" --arg base "<base-sha>" --arg head "<head-sha>" \
+  --arg report "<handoff-dir>/review.md" \
+  '{at: (now | todate), pr: $pr, base: $base, head: $head, report: $report}' \
+  >> "$RUN_DIR/reviews.jsonl"
 ```
+
+herdr status detection can lag (`agent_prompt_stalled`, or `wait` returning while
+the pane still shows a spinner). Poll for the report file and its marker as the
+primary completion signal.
 
 - A timeout/stalled response isn't proof of failed delivery. Inspect state/output
   before deciding anything; never blindly submit again.
@@ -150,17 +203,18 @@ herdr agent prompt "$PANE_ID" "$(<"$PROMPT_FILE")" --wait --timeout 120000
 - If blocked by approval, a question, or an error, read the UI and surface the
   blocker. Don't answer prompts automatically. An `idle`/`done` state alone isn't
   proof the review succeeded; `unknown` isn't completion either.
-- Read `herdr agent read <pane_id> --source recent-unwrapped --lines 1500`.
+- Read `<handoff-dir>/review.md`; fall back to
+  `herdr agent read <pane_id> --source recent-unwrapped --lines 1500`.
   Require the final report for **both** passes and its completion marker, not an
   echoed prompt containing the marker. If idle but incomplete, inspect the reason;
   ask for the missing pass only when safe, not by repeating the original task.
-- If the completed report cannot be recovered from scrollback, ask this reviewer
-  to write the full combined report to `<run_dir>/review.md` and reply with the
-  path. Wait and read that file. Don't fabricate missing findings.
+- If the report file is missing and scrollback is unreadable, ask this reviewer to
+  write the full report to that path and reply with it. Wait and read that file.
+  Don't fabricate missing findings.
 - Leave the reviewer pane and temporary artifacts open for inspection. Explain
   their paths; don't delete an active review's session snapshot or context.
 
-## 5. Verify and plan here
+## 6. Verify and plan here
 
 Follow `../plan-review-response/SKILL.md` from **Check the review is current**
 through its approval gate. It is canonical for finding verification, classification,
@@ -170,9 +224,13 @@ response format, tests, and delivery planning. Apply only these workflow overrid
 - Also recheck recorded content hashes. If the snapshot changed, identify stale
   findings and request a targeted re-review in the same pane before planning from
   obsolete code; don't launch a duplicate pane.
-- Preserve **C/S IDs** throughout verification and response mapping. For S findings,
+- Preserve **C/S/H IDs** throughout verification and response mapping. H points go
+  under **Decisions needed** with the reviewer's and your recommendation. For S findings,
   trace contracts/callers to confirm behavior is preserved; uncertain reductions
   need investigation, not a deletion recommendation.
+- Check CI (`gh pr checks`, read-only) and fold failures into **Required fixes**
+  as **CI1, CI2, ...** with the failing log excerpt and cause; wait for approval
+  like any other fix.
 - Split the plan into **Required fixes** and **Recommended simplifications**.
   Reconcile overlaps without simplifying away correctness fixes or safeguards.
 - If both passes are clean, say so rather than manufacture edits. The reviewer
