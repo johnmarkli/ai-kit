@@ -1,19 +1,20 @@
 ---
 name: plan-review-response
-description: Read the code review that another agent in the same herdr workspace wrote for the current PR, verify each finding against the code, and present a plan for addressing it — without editing anything. Use when the user says "look at the code review in the other agent", "plan how to address the review", "respond to the review from the other pane", or "what did the reviewer find and how do we fix it". Requires running inside herdr (HERDR_ENV=1).
+description: Read the code review that another agent in the same herdr workspace (or Rex session) wrote for the current PR, verify each finding against the code, and present a plan for addressing it — without editing anything. Use when the user says "look at the code review in the other agent", "plan how to address the review", "respond to the review from the other pane", or "what did the reviewer find and how do we fix it". Requires running inside herdr (HERDR_ENV=1) or Rex (REX_BLOCK).
 ---
 
 # Plan Review Response
 
 The usual setup: you built a PR in one pane, and a second agent in the same herdr
-workspace reviewed it. This skill pulls that review into your context, checks every
+workspace or Rex session reviewed it. This skill pulls that review into your context, checks every
 finding against the code, and turns it into a plan for the user to approve.
 
 **Plan only.** Don't edit files, commit, push, or post to GitHub until the user
 approves the plan.
 
 ## 0. Preconditions
-- `test "${HERDR_ENV:-}" = 1`. If you aren't in herdr, say so and stop.
+- `bash ~/dev/ai-kit/skills/_shared/agent-mux.sh backend` must print `herdr` or `rex`.
+  If it fails, say you aren't in herdr or Rex, and stop.
 - Know which PR you're on: run `gh pr view --json number,url,headRefOid,title` in the
   repo. If there isn't one, use the current branch against its base.
 
@@ -21,11 +22,12 @@ approves the plan.
 ```bash
 ~/dev/ai-kit/skills/plan-review-response/scripts/read-peer-review.sh
 ```
-- This reads every *other* agent pane in `$HERDR_WORKSPACE_ID` and writes each pane's
-  recent output to `/tmp/plan-review-response/<ws>/<pane>.txt`.
+- This reads every *other* agent pane in the current herdr workspace or Rex session
+  and writes each pane's recent output to `/tmp/plan-review-response/<ws>/<pane>.txt`.
 - It prints JSON per pane: `agent_status`, `cwd`, `file`, and `looks_like_review`.
+  Rex can't report a pane's `cwd` (it's `null`) and its status is read from pi's screen.
 - Pick the pane that has `looks_like_review: true` and the same `cwd` / worktree as
-  you.
+  you (under Rex, check the worktree path in the pane's output instead).
   - **Several candidates:** ask the user which pane holds the review.
   - **None:** tell the user and stop.
 - The user named a pane? Pass `--pane <id>`.
