@@ -52,6 +52,14 @@ cp -- "$CONTEXT_FILE" "$RUN_DIR/context.md"
 
 split="$(herdr pane split --pane "$HERDR_PANE_ID" --direction right --cwd "$PWD" --no-focus)"
 PANE="$(jq -er '.result.pane.pane_id' <<<"$split")"
+# The pane label is the reviewer's identity for reuse (find-reviewer.sh): it survives
+# restarts inside the pane and disappears with it. It links back to this run dir.
+LABEL="review-and-plan ${RUN_DIR##*/run.}"
+herdr pane rename "$PANE" "$LABEL" >/dev/null
+jq -n --arg pane "$PANE" --arg parent "$HERDR_PANE_ID" --arg ws "${HERDR_WORKSPACE_ID:-}" \
+  --arg cwd "$PWD" --arg label "$LABEL" \
+  '{pane_id:$pane, parent_pane_id:$parent, workspace_id:$ws, cwd:$cwd, label:$label,
+    model:"openai/gpt-6.2-sol", created_at:(now | todate)}' > "$RUN_DIR/reviewer.json"
 # Herdr supports only right/down splits. Swap identities to put the reviewer left.
 herdr pane swap --source-pane "$HERDR_PANE_ID" --target-pane "$PANE" >/dev/null
 # run-agent's first -- introduces the prompt; the second introduces native flags.
@@ -65,7 +73,7 @@ herdr pane run "$PANE" "$command" >/dev/null
 
 # pane run acknowledges queuing, not agent readiness; the caller must check it.
 jq -n --arg pane "$PANE" --arg parent "$HERDR_PANE_ID" \
-  --arg dir "$RUN_DIR" --arg cwd "$PWD" \
-  '{pane_id:$pane, parent_pane_id:$parent, agent:"pi", profile:"indigo", cwd:$cwd,
+  --arg dir "$RUN_DIR" --arg cwd "$PWD" --arg label "$LABEL" \
+  '{pane_id:$pane, parent_pane_id:$parent, label:$label, agent:"pi", profile:"indigo", cwd:$cwd,
     launch_status:"queued", model:"openai/gpt-6.2-sol", run_dir:$dir,
     prompt_file:($dir + "/prompt.md")}'

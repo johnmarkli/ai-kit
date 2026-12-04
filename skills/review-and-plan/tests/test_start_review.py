@@ -118,6 +118,13 @@ else:
         self.assertEqual(context.read_text(), self.context.read_text())
         self.assertEqual(data["pane_id"], "w1:p2")
         self.assertEqual(data["parent_pane_id"], "w1:p1")
+        # Labelled for reuse by find-reviewer.sh, linking back to this run dir.
+        run_id = Path(data["run_dir"]).name.removeprefix("run.")
+        rename = next(c for c in calls if c[:3] == ["herdr", "pane", "rename"])
+        self.assertEqual(rename[3:], ["w1:p2", f"review-and-plan {run_id}"])
+        self.assertEqual(data["label"], f"review-and-plan {run_id}")
+        reviewer = json.loads((Path(data["run_dir"]) / "reviewer.json").read_text())
+        self.assertEqual((reviewer["pane_id"], reviewer["cwd"]), ("w1:p2", str(self.root)))
         self.assertEqual(Path(data["prompt_file"]).read_text(), self.prompt.read_text())
         run_dir = Path(data["run_dir"])
         self.assertEqual(run_dir.stat().st_mode & 0o777, 0o700)

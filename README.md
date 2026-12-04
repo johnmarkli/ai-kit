@@ -186,6 +186,12 @@ The original agent waits for both, verifies each finding, then proposes fixes an
 optional simplifications for approval. Neither agent implements or publishes the
 review automatically. The reviewer pane stays open for inspection.
 
+If this workspace already has a reviewer for the same repo (a pane labelled
+`review-and-plan <run-id>`, found by `scripts/find-reviewer.sh`), it's reused instead
+of opening a new pane: a re-review from the last reviewed head for the same PR, or a
+full review for a different one. Each request writes its report to a file and is
+logged in the run dir's `reviews.jsonl`.
+
 Requires `herdr`, `pi`, `jq`, `run-agent` (and its `yq` dependency), an available
 `openai/gpt-6.2-sol` model, and `gh` (`glab` for GitLab). Conversation snapshots and handoffs remain local under
 `/tmp/review-and-plan-$UID/`, a validated caller-owned `0700` directory. Existing
@@ -199,6 +205,7 @@ Launcher checks (mocked commands; no live panes or paid model calls):
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s skills/review-and-plan/tests -v
 bash -n skills/review-and-plan/scripts/start-review.sh
+bash -n skills/review-and-plan/scripts/find-reviewer.sh
 bash -n skills/review-and-plan/scripts/private-temp-root.sh
 ```
 
