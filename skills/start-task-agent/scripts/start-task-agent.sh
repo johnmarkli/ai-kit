@@ -81,15 +81,21 @@ if [ -z "$BASE" ]; then
 fi
 LABEL="${LABEL:-$(label_from_branch "$BRANCH")}"
 
-if git -C "$REPO" show-ref --verify --quiet "refs/heads/$BRANCH"; then
-  die "branch already exists: $BRANCH (pick another name or open the existing worktree with 'herdr worktree open')"
-fi
 # Same layout herdr uses, so both tools (and pi's folder trust) see one set of worktrees.
 # Name by the main checkout even when --repo is itself a linked worktree.
 REPO_NAME="$(basename "$(dirname "$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)")")"
 WT_PATH="${WORKTREE_ROOT:-$HOME/.herdr/worktrees}/$REPO_NAME/${BRANCH//\//-}"
 
 printf -v AGENT_CMD 'run-agent --agent %q --profile %q -- "$(cat %q)"' "$AGENT" "$PROFILE" "$PROMPT_FILE"
+# Rex: start the agent in an existing checkout without recreating it.
+printf -v REX_RECOVER 'rex new %q -c %q -- %s' "$LABEL" "$WT_PATH" "$AGENT_CMD"
+
+if git -C "$REPO" show-ref --verify --quiet "refs/heads/$BRANCH"; then
+  if [ "$BACKEND" = herdr ]; then
+    die "branch already exists: $BRANCH (pick another name or open the existing worktree with 'herdr worktree open')"
+  fi
+  die "branch already exists: $BRANCH (pick another name, or if its worktree is at $WT_PATH, start the agent there with: $REX_RECOVER)"
+fi
 
 if [ "$DRY_RUN" = 1 ]; then
   echo "repo:    $REPO"
@@ -123,8 +129,11 @@ else
   mkdir -p "$(dirname "$WT_PATH")"
   git -C "$REPO" worktree add --quiet -b "$BRANCH" "$WT_PATH" "$BASE" || die "git worktree add failed"
   wt_path="$WT_PATH"
+  # Keep the worktree on failure: the session may exist even if Rex reported an error.
   session_json="$(bash "$MUX" new-session --label "$LABEL" --cwd "$wt_path" ${FOCUS/--no-focus/} -- \
-    run-agent --agent "$AGENT" --profile "$PROFILE" -- "$(cat "$PROMPT_FILE")")"
+    run-agent --agent "$AGENT" --profile "$PROFILE" -- "$(cat "$PROMPT_FILE")")" ||
+    die "Rex session launch failed; kept worktree $wt_path on branch $BRANCH. Check 'rex ls' for a
+session named \"$LABEL\" first; if there is none, start the agent with: $REX_RECOVER"
   pane_id="$(jq -r '.pane_id' <<<"$session_json")"
   ws_id="$(jq -r '.workspace_id' <<<"$session_json")"
 fi

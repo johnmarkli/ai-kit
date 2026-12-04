@@ -20,8 +20,11 @@
 #   agent-mux.sh keys PANE KEY...               # press keys (e.g. down enter)
 #   agent-mux.sh peers                          # other agent panes in this workspace (JSON)
 #
-# Rex has no agent detection, so its status is read from pi's screen:
-# a "Working" indicator = working, a selection dialog = blocked, pi's editor = idle.
+# Rex has no agent detection. A pane counts as pi only while its terminal title
+# starts with "π" and the process that set that title is still running; pi's live
+# UI at the bottom of the screen then gives working / blocked (dialog) / idle.
+# Anything else is "unknown". Rex's capture can lose scrollback after pi redraws,
+# so long reports should be written to a file rather than read from the screen.
 set -euo pipefail
 
 die() { echo "agent-mux: $*" >&2; exit 1; }
@@ -44,28 +47,44 @@ self_pane() {
   esac
 }
 
-# A full Rex block id also names its session, so target both to reach any session.
-rexb() { local b="$1"; shift; rex "$@" -s "$b" -b "$b"; }
+# rexb BLOCK SUBCOMMAND ARGS...: a full Rex block id also names its session, so
+# target both to reach any session. The flags go right after the subcommand so they
+# never land after a "--" that starts a launched command.
+rexb() { local b="$1" sub="$2"; shift 2; rex "$sub" -s "$b" -b "$b" "$@"; }
 
-# Rex starts commands directly; wrap so the pane drops to a shell afterwards (like
-# typing into herdr's shell). Prints the wrapper argv, one per line.
-shell_wrap() {
-  local sh="${SHELL:-/bin/bash}" cmd
-  printf -v cmd '%q ' "$@"
-  printf '%s\n' "$sh" -ic "$cmd; exec $sh -il"
+# Rex options + command for a new terminal that runs CMD with its argv intact, then
+# drops to an interactive shell (like typing into herdr's shell). --interactive gives
+# CMD the same environment as that shell, including ~/.zshrc.
+rex_launch() {
+  REX_LAUNCH=(--interactive -- bash -c '"$@"; exec "${SHELL:-/bin/bash}" -il' agent-mux "$@")
 }
 
 rex_screen() { rexb "$1" capture --unwrap --trim 2>/dev/null; }
 
+# Is pi in the foreground? pi titles the terminal "π - …"; shells may not reset the
+# title when pi exits, so the title's owner (Rex reports the process-group leader)
+# must still run and must not have become a bare interactive shell, e.g. a launch
+# wrapper that exec'd "$SHELL -il" under the same pid.
+rex_pi_running() {
+  local info title pid args
+  info="$(rexb "$1" do com.superlogical.terminal.title --json 2>/dev/null)" || return 1
+  title="$(jq -r '.title // ""' <<<"$info")"
+  pid="$(jq -r '.owner.pid // empty' <<<"$info")"
+  [[ "$title" == π* && -n "$pid" ]] || return 1
+  args="$(ps -o args= -p "$pid" 2>/dev/null)" || return 1
+  ! grep -qE '^-?([^ ]*/)?(zsh|bash|fish|sh|dash|ksh|tcsh)( -[A-Za-z]+)*[[:space:]]*$' <<<"$args"
+}
+
 rex_status() {
-  local screen tail
+  local screen live
   screen="$(rex_screen "$1")" || { echo gone; return; }
-  tail="$(grep -v '^[[:space:]]*$' <<<"$screen" | tail -n 30)"
+  rex_pi_running "$1" || { echo unknown; return; }
+  # Only pi's live UI (editor, dialogs, footer) at the bottom; never transcript text.
+  live="$(grep -v '^[[:space:]]*$' <<<"$screen" | tail -n 10)"
   # pi shows "Working... (esc to interrupt)", or "── ⠼ Working ──" in the editor border.
-  if grep -qE 'to interrupt\)|─.{0,4}Working' <<<"$tail"; then echo working
-  elif grep -qiE '↑↓ navigate|enter (to )?select|esc(ape)?/ctrl\+c (to )?cancel|trust (this|project)' \
-       <<<"$tail"; then echo blocked
-  elif grep -qE '^[[:space:]]*─{10,}[[:space:]]*$' <<<"$tail"; then echo idle
+  if grep -qE 'to interrupt\)|─.{0,4}Working' <<<"$live"; then echo working
+  elif grep -qiE '↑↓ navigate|enter (to )?select|esc(ape)?/ctrl\+c (to )?cancel' <<<"$live"; then echo blocked
+  elif grep -qE '^[[:space:]]*─{10,}[[:space:]]*$' <<<"$live"; then echo idle
   else echo unknown; fi
 }
 
@@ -77,12 +96,14 @@ cmd_status() {
   esac
 }
 
+# Prints the final status; exits non-zero on timeout or a herdr error.
 cmd_wait() {
-  local pane="$1" timeout_ms="${2:-120000}"
+  local pane="$1" timeout_ms="${2:-120000}" rc=0
   case "$BACKEND" in
     herdr)
-      herdr agent wait "$pane" --timeout "$timeout_ms" >/dev/null || true
-      cmd_status "$pane" ;;
+      herdr agent wait "$pane" --timeout "$timeout_ms" >/dev/null || rc=$?
+      cmd_status "$pane" || true
+      return "$rc" ;;
     rex)
       local deadline=$(( $(date +%s) + timeout_ms / 1000 )) s
       while :; do
@@ -111,14 +132,15 @@ case "$sub" in
       herdr)
         split="$(herdr pane split --pane "$parent" --direction right --cwd "$cwd" --no-focus)"
         pane="$(jq -er '.result.pane.pane_id' <<<"$split")"
+        # Print the id first so callers can report the pane if a later step fails.
+        echo "$pane"
         # Herdr supports only right/down splits. Swap identities to put the new pane left.
         herdr pane swap --source-pane "$parent" --target-pane "$pane" >/dev/null
         printf -v line '%q ' "$@"
-        echo "$pane"
         herdr pane run "$pane" "$line" >/dev/null || die "pane run failed for $pane" ;;
       rex)
-        wrapped=(); while IFS= read -r a; do wrapped+=("$a"); done < <(shell_wrap "$@")
-        out="$(rexb "$parent" split --split=left --focus=false -c "$cwd" --json --shell=none -- "${wrapped[@]}")"
+        rex_launch "$@"
+        out="$(rexb "$parent" split --split=left --focus=false -c "$cwd" --json "${REX_LAUNCH[@]}")"
         jq -er --arg p "$parent" '[.block_ids[] | select(. != $p)][0]' <<<"$out" ;;
     esac ;;
 
@@ -135,8 +157,8 @@ case "$sub" in
     done
     [[ "${1:-}" = -- ]] && shift
     [[ -n "$label" && $# -gt 0 ]] || die "new-session: --label and a command are required"
-    wrapped=(); while IFS= read -r a; do wrapped+=("$a"); done < <(shell_wrap "$@")
-    out="$(rex new "$label" -c "$cwd" --json --shell=none -- "${wrapped[@]}")"
+    rex_launch "$@"
+    out="$(rex new "$label" -c "$cwd" --json "${REX_LAUNCH[@]}")"
     sid="$(jq -er '.session_id' <<<"$out")"
     pane="$(jq -er '.initial_windows[0].block_ids[0]' <<<"$out")"
     if [[ $focus = 1 ]]; then
@@ -176,12 +198,17 @@ case "$sub" in
     case "$BACKEND" in
       herdr)
         if [[ -n "$wait_ms" ]]; then
-          herdr agent prompt "$pane" "$(<"$file")" --wait --timeout "$wait_ms" >/dev/null || true
-          cmd_status "$pane"
-        else
-          herdr agent prompt "$pane" "$(<"$file")" >/dev/null
-        fi ;;
+          # Keep herdr's exit status; the observed pane status is printed separately.
+          rc=0
+          herdr agent prompt "$pane" "$(<"$file")" --wait --timeout "$wait_ms" >/dev/null || rc=$?
+          cmd_status "$pane" || true
+          exit "$rc"
+        fi
+        herdr agent prompt "$pane" "$(<"$file")" >/dev/null ;;
       rex)
+        # Never type into a shell, a dialog, or a busy agent.
+        s="$(rex_status "$pane")"
+        [[ "$s" = idle ]] || die "prompt: $pane is $s, not idle; inspect it before sending"
         # Bracketed paste keeps newlines inside one prompt instead of submitting early.
         { printf '\033[200~'; cat -- "$file"; printf '\033[201~'; } | rexb "$pane" send
         sleep 0.5
@@ -214,7 +241,7 @@ case "$sub" in
           '[.result.agents[] | select(.workspace_id == $ws and .pane_id != $self)
             | {pane_id, agent, agent_status, cwd}]' ;;
       rex)
-        # Rex reports neither cwd nor agent kind; treat panes showing pi's UI as agents.
+        # Rex reports neither cwd nor agent kind; only panes running pi count.
         for b in $(rex block ls --json -s "$me" |
                    jq -r --arg self "$me" '.blocks[] | select(.block_id != $self
                      and (.creator_name == "com.superlogical.terminal")) | .block_id'); do
@@ -224,6 +251,6 @@ case "$sub" in
         done | jq -sc '.' ;;
     esac ;;
 
-  ""|-h|--help) sed -n '2,25p' "$0" ;;
+  ""|-h|--help) sed -n '2,27p' "$0" ;;
   *) die "unknown command: $sub" ;;
 esac

@@ -51,6 +51,8 @@ elif args[:2] == ['pane', 'split']:
     print(json.dumps({'result': {'pane': {'pane_id': 'w1:p2'}}}))
 elif args[:2] == ['pane', 'run'] and os.environ.get('FAIL_START'):
     sys.exit(1)
+elif args[:2] == ['pane', 'swap'] and os.environ.get('FAIL_SWAP'):
+    sys.exit(1)
 elif name == 'rex' and 'split' in args:
     if os.environ.get('FAIL_START'):
         sys.exit(1)
@@ -147,15 +149,18 @@ else:
         self.assertFalse(any(c[0] == "herdr" for c in calls))
         split = next(c for c in calls if c[0] == "rex" and "split" in c)
         self.assertEqual(split[split.index("-b") + 1], "block:parent")
+        # Targeting must reach rex, not the launched command after "--".
+        self.assertLess(split.index("-b"), split.index("--"))
+        self.assertLess(split.index("-s"), split.index("--"))
         self.assertIn("--split=left", split)
         self.assertIn("--focus=false", split)
         self.assertEqual(os.path.realpath(split[split.index("-c") + 1]), os.path.realpath(self.root))
+        self.assertIn("--interactive", split)
         wrapper = split[split.index("--") + 1 :]
-        self.assertEqual(wrapper[:2], ["/bin/zsh", "-ic"])
-        # The pane keeps a shell after the agent exits, like typing into herdr's shell.
-        line, _, tail = wrapper[2].partition("; exec ")
-        self.assertEqual(tail, "/bin/zsh -il")
-        command = shlex.split(line)
+        # argv passes through unquoted; the pane keeps a shell after the agent exits.
+        self.assertEqual(wrapper[:2], ["bash", "-c"])
+        self.assertIn('exec "${SHELL:-/bin/bash}" -il', wrapper[2])
+        command = wrapper[4:]
         self.assertEqual(command[:3], ["run-agent", "--profile", "indigo"])
         self.assertIn("--no-update", command)
         native = command[command.index("--") + 3 :]
@@ -166,6 +171,18 @@ else:
         self.assertEqual(data["parent_pane_id"], "block:parent")
         self.assertEqual(data["backend"], "rex")
         self.assertFalse(any(c[0] == "rex" and "send" in c for c in calls))
+
+    def test_swap_failure_still_reports_pane(self):
+        self.env["FAIL_SWAP"] = "1"
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("reviewer pane=w1:p2", result.stderr)
+        calls = self.calls()
+        self.assertFalse(any(c[:3] == ["herdr", "pane", "run"] for c in calls))
+        self.assertFalse(any("close" in c for c in calls))
+        for line in result.stderr.splitlines():
+            if line.startswith("run_dir="):
+                shutil.rmtree(line.removeprefix("run_dir="))
 
     def test_rex_start_failure_reports_run_dir(self):
         self.use_rex()

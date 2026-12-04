@@ -83,9 +83,14 @@ sleep 10; bash "$MUX" read <pane_id> --lines 40
   - Trust parent `~/.herdr/worktrees/<repo>`, which covers future worktrees
   - Trust for this session only
 
-  If they pick one, send it with `bash "$MUX" keys <pane_id> down enter` (arrow keys + Enter).
+  If they pick one, read the pane first (`bash "$MUX" read <pane_id> --lines 20`) to see
+  which option is highlighted. Send only the arrow keys needed to reach their choice
+  (e.g. `bash "$MUX" keys <pane_id> down`), read again to confirm the highlight, then
+  `bash "$MUX" keys <pane_id> enter`.
 - **Agent working** (status line visible, tool calls running): done.
 - **Error / shell prompt back:** read the output, fix it, and relaunch with `bash "$MUX" run <pane_id> '<cmd>'`.
+- **Rex launch failed:** the script keeps the worktree and prints a recovery command.
+  Check `rex ls` for the session first; don't recreate the worktree or delete it.
 
 ## 5. Report
 Briefly give the user:

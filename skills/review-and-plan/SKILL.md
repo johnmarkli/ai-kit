@@ -138,7 +138,9 @@ happened within the window, or the wrapper exits/errors, inspect
 `bash "$MUX" read <pane_id>` and surface the blocker; don't blindly relaunch. Don't submit to `working`, `blocked`,
 or `unknown` states, and don't answer trust/approval dialogs automatically.
 
-Once the reviewer is confirmed ready, submit **once** using the saved prompt file:
+Once the reviewer is confirmed ready, submit **once** using the saved prompt file.
+Under Rex, `prompt` refuses to type unless the pane is `idle`, so a shell or dialog
+never receives the review prompt:
 
 ```bash
 # Set PANE_ID and PROMPT_FILE from the launcher's returned JSON.
@@ -159,6 +161,9 @@ the status.
   Require the final report for **both** passes and its completion marker, not an
   echoed prompt containing the marker. If idle but incomplete, inspect the reason;
   ask for the missing pass only when safe, not by repeating the original task.
+- Under Rex, `read` returns only what Rex still holds, and pi's redraws (e.g. after
+  compaction) can drop earlier scrollback. If the report doesn't start with its
+  Snapshot section, use the file fallback below; this is expected, not a failure.
 - If the completed report cannot be recovered from scrollback, ask this reviewer
   to write the full combined report to `<run_dir>/review.md` and reply with the
   path. Wait and read that file. Don't fabricate missing findings.
