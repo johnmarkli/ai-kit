@@ -272,6 +272,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# The shell's cwd may have been deleted (e.g. its git worktree was removed). Agents
+# crash on startup in that case (getcwd/uv_cwd ENOENT), so fail early with a hint.
+if ! pwd -P >/dev/null 2>&1; then
+  echo "Error: current directory no longer exists (deleted worktree?)." >&2
+  echo "Run \`cd\` into an existing directory (e.g. your repo) and retry." >&2
+  exit 1
+fi
+
 # Resolve the real script path, following symlinks (e.g. when installed on PATH).
 SCRIPT_SOURCE="${BASH_SOURCE[0]}"
 while [[ -L "$SCRIPT_SOURCE" ]]; do
