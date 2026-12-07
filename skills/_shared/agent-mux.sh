@@ -28,6 +28,7 @@
 #   agent-mux.sh workspace                      # current workspace / Rex session id
 #   agent-mux.sh tab                            # Rex only: current tab (window) id
 #   agent-mux.sh tab-session WINDOW             # Rex only: session holding that tab
+#                                               # (exit 1: no such tab; 2: can't tell)
 #   agent-mux.sh close-workspace WORKSPACE      # close a herdr workspace, or a Rex tab
 #                                               # (window:… id; Rex sessions are never closed)
 #   agent-mux.sh register-session SESSION WORKTREE --window W | register-session W --closing |
@@ -105,9 +106,10 @@ rex_all_windows() {
 
 # Session that currently holds a Rex window (tab). Rex resolves a bare window id only
 # inside the caller's session, and tabs can move (rex window move --to), so search all.
+# Returns 1 if the tab is in no session, 2 if the tabs couldn't all be listed.
 rex_window_session() {
   local all
-  all="$(rex_all_windows)" || return 1
+  all="$(rex_all_windows)" || return 2
   awk -F'\t' -v w="$1" '$2 == w { print $1; found = 1; exit } END { exit !found }' <<<"$all"
 }
 
@@ -325,7 +327,8 @@ case "$sub" in
       win="$(jq -er '.window_id' <<<"$out")"
       pane="$(jq -er '.block_ids[0]' <<<"$out")"
     else
-      out="$(rex new "$label" -c "$cwd" --json "${REX_LAUNCH[@]}")"
+      # Name the first tab too, so the task's tab is findable by label in either path.
+      out="$(rex new "$label" --window "$label" -c "$cwd" --json "${REX_LAUNCH[@]}")"
       sid="$(jq -er '.session_id' <<<"$out")"
       win="$(jq -er '.initial_windows[0].window_id' <<<"$out")"
       pane="$(jq -er '.initial_windows[0].block_ids[0]' <<<"$out")"
@@ -337,7 +340,10 @@ case "$sub" in
     recorded=false
     if [[ -n "$wt" ]]; then
       if bash "$0" register-session "$sid" "$wt" --window "$win"; then recorded=true
-      else echo "agent-mux: couldn't record $win -> $wt; close-workspace will refuse it" >&2; fi
+      else
+        printf -v fix '%q ' bash "$0" register-session "$sid" "$wt" --window "$win"
+        echo "agent-mux: tab $win opened but isn't recorded; once fixed, record it with: ${fix% }" >&2
+      fi
     fi
     jq -n --arg ws "$sid" --arg win "$win" --arg pane "$pane" --argjson rec "$recorded" \
       '{workspace_id:$ws, window_id:$win, pane_id:$pane, recorded:$rec}' ;;
@@ -461,7 +467,12 @@ case "$sub" in
 
   tab-session)
     [[ "$BACKEND" = rex ]] || die "tab-session: Rex only"
-    rex_window_session "${1:?tab-session: WINDOW required}" || die "no such Rex window: $1" ;;
+    rc=0; rex_window_session "${1:?tab-session: WINDOW required}" || rc=$?
+    case $rc in
+      0) ;;
+      1) die "no such Rex window: $1" ;;
+      *) echo "agent-mux: couldn't list every Rex tab to find $1" >&2; exit 2 ;;
+    esac ;;
 
   panes)
     # All panes in a workspace (default: this one), including this pane, as JSON:
@@ -544,6 +555,18 @@ case "$sub" in
       die "$sub: Rex tasks are recorded by tab (window:… id), not by session: $win"
     reg="$reg_dir/${win//[^A-Za-z0-9._-]/_}.json"
     [[ ! -L "$reg" ]] || die "session record is a symlink: $reg"
+    if [[ "$sub" != session-record ]]; then
+      # Serialize changes: two registrations (e.g. competing resumes) must not both
+      # see "no owner" and publish separate bindings for one worktree.
+      lock="$reg_dir/.lock" locked=0
+      for _ in $(seq 1 50); do
+        if mkdir "$lock" 2>/dev/null; then locked=1; break; fi
+        sleep 0.1
+      done
+      [[ $locked = 1 ]] ||
+        die "session records are locked ($lock); if no registration is running, remove it"
+      trap 'rmdir "$lock" 2>/dev/null' EXIT
+    fi
     case "$sub" in
       register-session)
         if [[ "${2:-}" = --closing ]]; then
@@ -563,21 +586,37 @@ case "$sub" in
               die "$win is already recorded for branch $old_branch, not $branch"
             exit 0   # same binding: keep the record as is (including a closing mark)
           fi
-          # One tab per worktree: drop the record of the tab this one replaces.
+          # One tab per worktree: this tab may take over only from a tab that's gone,
+          # never from a live one (its agent may still use the worktree, and cleanup
+          # would only check the new tab) or from a close in progress.
+          replaced=()
           for f in "$reg_dir"/window_*.json; do
             [[ -f "$f" && ! -L "$f" && "$f" != "$reg" ]] || continue
             [[ "$(jq -r '.worktree // ""' "$f" 2>/dev/null)" = "$wt" ]] || continue
+            ow="$(jq -r '.window_id // ""' "$f")"
             old_branch="$(jq -r '.branch // ""' "$f" 2>/dev/null)"
             [[ "$old_branch" = "$branch" ]] ||
-              die "$wt is recorded for branch $old_branch in another tab, not $branch"
-            echo "agent-mux: moved the record for $wt from $(jq -r '.window_id' "$f") to $win" >&2
-            rm -f "$f"
+              die "$wt is recorded for branch $old_branch in tab $ow, not $branch"
+            [[ "$(jq -r '.closing // false' "$f")" != true ]] ||
+              die "$wt is being closed (tab $ow); finish that close-workspace first"
+            [[ -n "${all_tabs+x}" ]] || all_tabs="$(rex_all_windows)" ||
+              die "can't list Rex tabs to check whether $ow is still open; nothing changed"
+            ! cut -f2 <<<"$all_tabs" | grep -qxF -- "$ow" ||
+              die "$wt is recorded for tab $ow, which is still open; close it first (start-task-agent --resume --close-old-tab)"
+            replaced+=("$f")
           done
           new="$(jq -nc --arg s "$id" --arg win "$win" --arg w "$wt" --arg b "$branch" \
                  '{session_id:$s, window_id:$win, worktree:$w, branch:$b, created_at:(now | todate)}')"
         fi
-        tmp="$(mktemp "$reg_dir/.record.XXXXXX")"
-        printf '%s\n' "$new" > "$tmp" && mv -f "$tmp" "$reg" ;;
+        # Publish the new record before dropping the one it replaces, so a failure
+        # never leaves the worktree unrecorded.
+        tmp="$(mktemp "$reg_dir/.record.XXXXXX")" || die "couldn't stage the record for $win"
+        { printf '%s\n' "$new" > "$tmp" && mv -f "$tmp" "$reg"; } ||
+          { rm -f "$tmp"; die "couldn't write the record for $win"; }
+        for f in ${replaced[@]+"${replaced[@]}"}; do
+          echo "agent-mux: moved the record for $wt from $(jq -r '.window_id' "$f") to $win" >&2
+          rm -f "$f"
+        done ;;
       session-record)
         [[ -r "$reg" ]] || die "no recorded worktree for $win"
         jq -ec --arg w "$win" 'select(.window_id == $w)' "$reg" || die "no recorded worktree for $win" ;;
@@ -595,6 +634,6 @@ case "$sub" in
         rex window close -s "$wsid" "$1" >/dev/null ;;
     esac ;;
 
-  ""|-h|--help) sed -n '2,55p' "$0" ;;
+  ""|-h|--help) sed -n '2,56p' "$0" ;;
   *) die "unknown command: $sub" ;;
 esac

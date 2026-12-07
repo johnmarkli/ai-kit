@@ -497,20 +497,32 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.assertIn(f"register-session session:s9 {os.path.realpath(self.wt)} --window window:t1",
                       r.stderr)
         self.assert_rex_untouched()
-        # Following that advice makes the tab closable.
-        mux = SCRIPT.parents[2] / "_shared/agent-mux.sh"
-        subprocess.run(["bash", str(mux), "register-session", "session:s9",
-                        os.path.realpath(self.wt), "--window", "window:t1"],
+        # Running the printed command as-is makes the tab closable.
+        subprocess.run(["bash", "-c", r.stderr.strip().splitlines()[-1]],
                        env=self.env, check=True, capture_output=True)
         r, out = self.run_rex(workspace=None)
         self.assertEqual((r.returncode, out["status"]), (0, "ready"), r.stderr)
+
+    def test_rex_printed_record_command_survives_spaces(self):
+        # C4: a legitimate checkout path with spaces must paste as one argument.
+        spaced = Path(self.temp.name) / "dir with spaces" / "wt b"
+        spaced.parent.mkdir()
+        git(self.repo, "worktree", "add", "-q", "-b", f"{self.branch}-sp", str(spaced))
+        self.use_rex(record=False)
+        self.cfg["rex_my_window"] = "window:t1"
+        r, _ = self.run_rex(workspace=None, cwd=spaced)
+        self.assertEqual(r.returncode, 1)
+        subprocess.run(["bash", "-c", r.stderr.strip().splitlines()[-1]],
+                       env=self.env, check=True, capture_output=True)
+        self.assertEqual(json.loads(self.record.read_text())["worktree"], os.path.realpath(spaced))
 
     def test_rex_unrecorded_other_tab_doesnt_guess_a_worktree(self):
         # The caller's cwd says nothing about a tab it isn't running in.
         self.use_rex(record=False)
         r, _ = self.run_rex("--execute")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("register-session session:s9 <worktree> --window window:t1", r.stderr)
+        self.assertIn("register-session session:s9 <WORKTREE> --window window:t1", r.stderr)
+        self.assertIn("append the worktree path", r.stderr)
         self.assert_rex_untouched()
 
     def test_rex_refuses_worktree_that_disagrees_with_the_record(self):

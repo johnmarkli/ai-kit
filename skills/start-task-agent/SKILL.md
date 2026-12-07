@@ -113,6 +113,12 @@ No fetch, branch or worktree is created. The new tab goes into the session of th
 previous tab (unless `--session` says otherwise), and the record moves to the new tab;
 one worktree has one task tab. A failed launch prints this command ready to run.
 
+If the previous tab is still open, `--resume` refuses: its agent might still be using the
+worktree. Check that tab (`bash "$MUX" panes <window>`, `read`), tell the user what's
+there, and only after they confirm the old agent is gone or may be stopped, re-run with
+`--close-old-tab`. That closes the old tab first, but still refuses if a pi there is
+working, waiting on a dialog, holding unsent text, or is on another host.
+
 ## 4. Check startup
 ```bash
 sleep 10; bash "$MUX" read <pane_id> --lines 40
@@ -130,9 +136,10 @@ sleep 10; bash "$MUX" read <pane_id> --lines 40
 - **Error / shell prompt back:** read the output, fix it, and relaunch with `bash "$MUX" run <pane_id> '<cmd>'`.
 - **Rex launch failed:** the script keeps the worktree and prints a `--resume` command.
   Check `rex window ls -s <session>` (or `rex ls`) for the tab first; don't recreate the
-  worktree or delete it. If a tab did open but isn't recorded (`"recorded": false`),
-  record it with `bash "$MUX" register-session <session> <worktree> --window <window_id>`
-  once the user confirms the pair.
+  worktree or delete it.
+- **Tab running but not recorded** (`"recorded": false`, exit 0): don't relaunch. Tell
+  the user why recording failed (stderr) and, once fixed, run the `register-session`
+  command it printed.
 
 ## 5. Report
 Briefly give the user:

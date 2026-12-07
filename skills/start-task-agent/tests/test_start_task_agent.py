@@ -34,6 +34,20 @@ elif a[:1] == ["ls"]:
     print(json.dumps({"sessions": [{"session_id": s} for s in wins]}))
 elif a[:2] == ["window", "ls"]:
     print(json.dumps({"windows": [{"window_id": w} for w in wins[a[a.index("-s") + 1]]]}))
+elif a[:2] == ["block", "ls"] and os.environ.get("OLD_TAB_PI"):
+    # The old tab holds one pi pane in state OLD_TAB_PI (working / idle).
+    print(json.dumps({"blocks": [{"block_id": "block:old", "label": "",
+                                  "creator_name": "com.superlogical.terminal"}]}))
+elif a[:1] == ["capture"]:
+    border = "\u2500" * 20
+    ui = f"{border}\n\n{border}\n~/wt\nstats\n"
+    print(("\u283c Working... (esc to interrupt)\n" if os.environ["OLD_TAB_PI"] == "working" else "") + ui, end="")
+elif a[:1] == ["do"] and "com.superlogical.terminal.title" in a:
+    print(json.dumps({"title": "\u03c0 - wt", "owner": {"pid": int(os.environ["OWNER_PID"])}}))
+elif a[:1] == ["whoami"]:
+    print(json.dumps({"endpoint": "unix:///tmp/rex.sock", "host_id": "h"}))
+elif a[:2] == ["block", "inspect"]:
+    print(json.dumps({"block": {"host_id": "h", "window_id": "window:self"}}))
 """
 
 
@@ -93,7 +107,10 @@ class StartTaskAgentRexTests(unittest.TestCase):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         out = json.loads(result.stdout)
-        self.assertEqual((out["workspace_id"], out["window_id"]), ("session:t1", "window:n1"))
+        self.assertEqual((out["workspace_id"], out["window_id"], out["recorded"]),
+                         ("session:t1", "window:n1", True))
+        new = next(c for c in self.rex_calls() if c[:1] == ["new"])
+        self.assertEqual(new[new.index("--window") + 1], "GET-1 demo")  # C5
         record = self.record("window:n1")
         self.assertEqual((record["session_id"], record["worktree"], record["branch"]),
                          ("session:t1", os.path.realpath(out["worktree"]), "me/get-1-demo"))
@@ -110,6 +127,18 @@ class StartTaskAgentRexTests(unittest.TestCase):
         tab = next(c for c in calls if c[:2] == ["window", "new"])
         self.assertEqual(tab[2:5], ["GET-1 demo", "-s", "session:shared"])
         self.assertEqual(self.record("window:w1")["session_id"], "session:shared")
+
+    def test_unrecorded_tab_is_reported_not_relaunched(self):
+        # C3: the tab is running but couldn't be recorded: say so, with the fix.
+        self.env["REX_OK"] = "1"
+        (self.state / "ai-kit/rex-sessions").mkdir(parents=True)
+        (self.state / "ai-kit/rex-sessions").chmod(0o755)  # not private: registration refuses
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(json.loads(result.stdout)["recorded"])
+        self.assertIn("isn't recorded", result.stderr)
+        self.assertIn("register-session session:t1", result.stderr)
+        self.assertNotIn("--resume", result.stderr)
 
     def test_unknown_session_is_refused(self):
         self.env["REX_OK"] = "1"
@@ -160,19 +189,55 @@ class StartTaskAgentRexTests(unittest.TestCase):
         self.env["REX_OK"] = "1"
         self.assertEqual(self.run_script("--session", "session:shared").returncode, 0)
         self.assertEqual(self.record("window:w1")["session_id"], "session:shared")
-        # The agent crashed; its tab (window:w1) was then moved to session:other.
-        self.env["REX_WINDOWS"] = json.dumps({"session:shared": [], "session:other": ["window:w1"]})
+        # The agent crashed and its tab was closed; the session it was in still exists.
+        self.env["REX_WINDOWS"] = json.dumps({"session:shared": [], "session:other": []})
         Path(self.env["REX_LOG"]).unlink()
         self.env["REX_NEW_WINDOW"] = "window:w2"
         result = self.run_script("--resume", str(self.wt), new=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         tab = next(c for c in self.rex_calls() if c[:2] == ["window", "new"])
-        self.assertEqual(tab[2:5], ["GET-1 demo", "-s", "session:other"])
+        self.assertEqual(tab[2:5], ["GET-1 demo", "-s", "session:shared"])
         self.assertFalse(any(c[:2] == ["worktree", "add"] for c in self.rex_calls()))
         # One tab per worktree: the record moved to the new tab.
         self.assertIsNone(self.record("window:w1"))
-        self.assertEqual(self.record("window:w2")["session_id"], "session:other")
+        self.assertEqual(self.record("window:w2")["session_id"], "session:shared")
         self.assertEqual(json.loads(result.stdout)["window_id"], "window:w2")
+
+    def test_resume_refuses_while_the_old_tab_is_open(self):
+        # C1: its agent may still use the worktree; resume only after closing it.
+        self.env["REX_OK"] = "1"
+        self.run_script("--session", "session:shared")
+        # The old tab now lives in session:other (moved); it's still open.
+        self.env["REX_WINDOWS"] = json.dumps({"session:shared": [], "session:other": ["window:w1"]})
+        self.env["REX_NEW_WINDOW"] = "window:w2"
+        result = self.run_script("--resume", str(self.wt), new=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("window:w1 (session session:other) is still open", result.stderr)
+        self.assertIn("--close-old-tab", result.stderr)
+        self.assertIsNotNone(self.record("window:w1"))
+        # A busy pi there is never stopped, even with --close-old-tab.
+        self.env.update(OLD_TAB_PI="working", OWNER_PID=str(os.getpid()))
+        result = self.run_script("--resume", str(self.wt), "--close-old-tab", new=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("busy or holds unsent text", result.stderr)
+        self.assertFalse(any(c[:2] == ["window", "close"] for c in self.rex_calls()))
+        # An idle (or crashed) agent's tab is closed, then the new tab takes over.
+        self.env["OLD_TAB_PI"] = "idle"
+        # The fake can't really close tabs: after "close", report w1 gone.
+        rex = Path(self.env["PATH"].split(":")[0]) / "rex"
+        rex.write_text(rex.read_text().replace(
+            'wins = json.loads(os.environ.get("REX_WINDOWS", "{}"))',
+            'wins = json.loads(os.environ.get("REX_WINDOWS", "{}"))\n'
+            'closed = os.environ["REX_LOG"] + ".closed"\n'
+            'if a[:2] == ["window", "close"]: open(closed, "w").close()\n'
+            'if os.path.exists(closed): wins = {s: [w for w in ws if w != "window:w1"] for s, ws in wins.items()}'))
+        result = self.run_script("--resume", str(self.wt), "--close-old-tab", new=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(["window", "close", "-s", "session:other", "window:w1"], self.rex_calls())
+        new = [c for c in self.rex_calls() if c[:2] == ["window", "new"]][-1]
+        self.assertEqual(new[2:5], ["GET-1 demo", "-s", "session:other"])
+        self.assertIsNone(self.record("window:w1"))
+        self.assertEqual(self.record("window:w2")["session_id"], "session:other")
 
     def test_resume_refuses_non_task_checkouts(self):
         self.env["REX_OK"] = "1"

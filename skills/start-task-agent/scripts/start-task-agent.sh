@@ -6,15 +6,17 @@
 #   start-task-agent.sh --repo <dir> --branch <name> --prompt-file <file> \
 #       [--profile <name>] [--agent <pi|claude|omp>] [--label <text>] \
 #       [--remote <name>] [--base <ref>] [--session <rex id|label>] [--focus] [--dry-run]
-#   start-task-agent.sh --resume <worktree> --prompt-file <file> [--session <rex id|label>] \
-#       [--profile ...] [--agent ...] [--label ...] [--focus] [--dry-run]       # Rex only
+#   start-task-agent.sh --resume <worktree> --prompt-file <file> [--close-old-tab] \
+#       [--session <rex id|label>] [--profile ...] [--agent ...] [--label ...] [--focus] [--dry-run]
 #
 # --label is the herdr workspace / Rex tab name. Default: derived from the branch as
 # "<TICKET-ID> <short desc>", e.g. johnli/get-4050-fix-appt-dedupe -> "GET-4050 fix appt dedupe".
 # Rex: the agent runs in a new tab of --session, or of a new session named --label. The
 # tab is recorded with its worktree, so close-workspace can close it (never the session).
-# --resume relaunches an existing task worktree (after a crash, or a closed tab) in a new
-# tab, by default in the session of its previous tab, and moves its record there.
+# --resume (Rex only) relaunches an existing task worktree (after a crash, or a closed
+# tab) in a new tab, by default in the session of its previous tab, and moves its record
+# there. It refuses while the previous tab is still open; --close-old-tab (only after the
+# user confirms) closes it first, unless a pi there is busy or holds unsent text.
 #
 # Prints a JSON summary (workspace, window, pane, worktree path, branch) on success.
 set -euo pipefail
@@ -46,7 +48,7 @@ label_from_branch() {
 }
 
 REPO="" BRANCH="" PROMPT_FILE="" PROFILE="default" AGENT="pi" LABEL=""
-REMOTE="" BASE="" FOCUS="--no-focus" DRY_RUN=0 SESSION="" SESSION_ID="" RESUME=""
+REMOTE="" BASE="" FOCUS="--no-focus" DRY_RUN=0 SESSION="" SESSION_ID="" RESUME="" CLOSE_OLD="" OLD_TAB=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -60,9 +62,10 @@ while [ $# -gt 0 ]; do
     --base) BASE="$2"; shift 2 ;;
     --session) SESSION="$2"; shift 2 ;;
     --resume) RESUME="$2"; shift 2 ;;
+    --close-old-tab) CLOSE_OLD=1; shift ;;
     --focus) FOCUS="--focus"; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
-    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
     *) die "unknown arg: $1" ;;
   esac
 done
@@ -96,13 +99,24 @@ if [ -n "$SESSION" ]; then
   [ "$BACKEND" = rex ] || die "--session is Rex only (herdr always gets a new workspace)"
   SESSION_ID="$(rex session inspect "$SESSION" --json 2>/dev/null | jq -er '.session_id')" ||
     die "no such Rex session: $SESSION"
-elif [ -n "$RESUME" ]; then
-  # Default: back into the session of the task's previous tab (where it is now, or was).
-  if prev="$(bash "$MUX" session-record --worktree "$WT_PATH" 2>/dev/null)"; then
-    SESSION_ID="$(bash "$MUX" tab-session "$(jq -r '.window_id' <<<"$prev")" 2>/dev/null)" ||
-      SESSION_ID="$(rex session inspect "$(jq -r '.session_id' <<<"$prev")" --json 2>/dev/null |
-                    jq -er '.session_id')" || SESSION_ID=""
-  fi
+fi
+[ -z "$CLOSE_OLD" ] || [ -n "$RESUME" ] || die "--close-old-tab only goes with --resume"
+if [ -n "$RESUME" ] && prev="$(bash "$MUX" session-record --worktree "$WT_PATH" 2>/dev/null)"; then
+  # The task's previous tab: while it's open its agent may still use the worktree, so
+  # don't start a second one next to it. Default session: where that tab is (or was).
+  old="$(jq -r '.window_id' <<<"$prev")" rc=0
+  old_session="$(bash "$MUX" tab-session "$old" 2>/dev/null)" || rc=$?
+  case $rc in
+    0) [ "$old" != "$(bash "$MUX" tab 2>/dev/null || true)" ] ||
+         die "the task's previous tab $old is this tab; run --resume from another tab"
+       [ -n "$CLOSE_OLD" ] ||
+         die "the task's previous tab $old (session $old_session) is still open. Confirm with the user that its agent is gone or may be stopped, then add --close-old-tab"
+       OLD_TAB="$old" ;;
+    1) old_session="$(rex session inspect "$(jq -r '.session_id' <<<"$prev")" --json 2>/dev/null |
+                      jq -er '.session_id')" || old_session="" ;;
+    *) die "can't list Rex tabs to check whether the previous tab $old is still open; nothing changed" ;;
+  esac
+  [ -n "$SESSION_ID" ] || SESSION_ID="$old_session"
 fi
 
 # Remote: explicit > `fork` (upstream in fork-based setups) > `origin`.
@@ -153,6 +167,7 @@ if [ "$DRY_RUN" = 1 ]; then
     echo "create:  herdr worktree create --cwd $REPO --branch $BRANCH --base $BASE --label \"$LABEL\" $FOCUS"
   elif [ -n "$RESUME" ]; then
     echo "resume:  $WT_PATH on $BRANCH"
+    [ -z "$OLD_TAB" ] || echo "close:   previous tab $OLD_TAB"
   else
     echo "create:  git -C $REPO worktree add -b $BRANCH $WT_PATH $BASE"
     if [ -n "$SESSION_ID" ]; then
@@ -179,6 +194,15 @@ if [ "$BACKEND" = herdr ]; then
   sleep 2
   herdr pane run "$pane_id" "$AGENT_CMD" >/dev/null
 else
+  if [ -n "$OLD_TAB" ]; then
+    # The user confirmed the old agent is gone, but never stop a pi that's visibly
+    # working, waiting on a dialog, holding unsent text, or can't be verified.
+    old_panes="$(bash "$MUX" panes "$OLD_TAB")" || die "couldn't inspect the previous tab $OLD_TAB"
+    busy="$(jq -r '.[] | select(.state == "working" or .state == "blocked" or .state == "draft"
+                               or .state == "remote") | "\(.pane_id) (\(.state))"' <<<"$old_panes")"
+    [ -z "$busy" ] || die "previous tab $OLD_TAB has a pi that's busy or holds unsent text: $busy; nothing changed"
+    bash "$MUX" close-workspace "$OLD_TAB" || die "couldn't close the previous tab $OLD_TAB; nothing changed"
+  fi
   if [ -z "$RESUME" ]; then
     [ ! -e "$WT_PATH" ] || die "worktree path already exists: $WT_PATH"
     mkdir -p "$(dirname "$WT_PATH")"
@@ -199,9 +223,13 @@ tab named \"$LABEL\" first; if there is none, relaunch the agent with: $REX_RECO
   pane_id="$(jq -r '.pane_id' <<<"$session_json")"
   ws_id="$(jq -r '.workspace_id' <<<"$session_json")"
   window_id="$(jq -r '.window_id // empty' <<<"$session_json")"
+  recorded="$(jq -r '.recorded' <<<"$session_json")"
+  # The tab is running, so don't relaunch: it only needs recording (mux printed how).
+  [ "$recorded" = true ] ||
+    echo "start-task-agent: agent started in tab $window_id, but the tab isn't recorded; close-workspace will refuse it until it is (see the register-session command above)" >&2
 fi
 
-jq -n --arg backend "$BACKEND" --arg ws "$ws_id" --arg win "${window_id:-}" --arg label "$LABEL" --arg pane "$pane_id" --arg path "$wt_path" --arg branch "$BRANCH" \
+jq -n --arg backend "$BACKEND" --arg ws "$ws_id" --arg win "${window_id:-}" --arg rec "${recorded:-}" --arg label "$LABEL" --arg pane "$pane_id" --arg path "$wt_path" --arg branch "$BRANCH" \
   --arg base "$BASE" --arg base_sha "$(git -C "$REPO" rev-parse --short "$BASE" 2>/dev/null || true)" \
   --arg profile "$PROFILE" --arg agent "$AGENT" --arg prompt "$PROMPT_FILE" \
-  '{backend:$backend, workspace_id:$ws, window_id:(if $win == "" then null else $win end), label:$label, pane_id:$pane, worktree:$path, branch:$branch, base:$base, base_sha:$base_sha, agent:$agent, profile:$profile, prompt_file:$prompt}'
+  '{backend:$backend, workspace_id:$ws, window_id:(if $win == "" then null else $win end), recorded:(if $rec == "" then null else ($rec == "true") end), label:$label, pane_id:$pane, worktree:$path, branch:$branch, base:$base, base_sha:$base_sha, agent:$agent, profile:$profile, prompt_file:$prompt}'

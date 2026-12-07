@@ -417,6 +417,25 @@ class AgentMuxTests(unittest.TestCase):
                 self.assertEqual((rec["session_id"], rec["window_id"], rec["worktree"]),
                                  (sid, win, os.path.realpath(wt)))
 
+    def test_rex_new_session_names_its_first_tab(self):
+        self.mux("new-session", "--label", "GET-1 demo", "--", "true")
+        new = next(c for c in self.calls() if c[:2] == ["rex", "new"])
+        self.assertEqual(new[new.index("--window") + 1], "GET-1 demo")
+        self.assertLess(new.index("--window"), new.index("--"))
+
+    def test_rex_launch_reports_a_tab_it_couldnt_record(self):
+        # C3: the tab is running; say so and how to record it, don't fail the launch.
+        state = self.root / "state"
+        (state / "ai-kit/rex-sessions").mkdir(parents=True)
+        (state / "ai-kit/rex-sessions").chmod(0o755)  # not private: registration refuses
+        wt = self.git_worktree()
+        r = self.mux("new-tab", "--session", "x", "--label", "L", "--worktree", str(wt),
+                     "--", "true", env={"XDG_STATE_HOME": str(state)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(json.loads(r.stdout)["recorded"])
+        self.assertIn("window:w1 opened but isn't recorded", r.stderr)
+        self.assertIn("register-session session:shared", r.stderr)
+
     def test_rex_launch_refuses_a_bad_worktree_before_opening_a_tab(self):
         r = self.mux("new-tab", "--session", "x", "--label", "L",
                      "--worktree", str(self.root), "--", "true")
@@ -539,6 +558,58 @@ class AgentMuxTests(unittest.TestCase):
         self.assertEqual(json.loads(self.mux("session-record", "window:new").stdout)["session_id"],
                          "session:s2")
         self.assertEqual(self.mux("session-record", "window:b").returncode, 0)  # untouched
+
+    def test_rex_record_never_moves_away_from_an_open_tab(self):
+        # C1: the old tab's agent may still use the worktree; only a gone tab is replaced.
+        self.env["XDG_STATE_HOME"] = str(self.root / "state")
+        wt = self.git_worktree()
+        self.mux("register-session", "session:s1", str(wt), "--window", "window:old")
+        self.env.update(REX_SESSIONS="session:s1",
+                        REX_WINDOWS=json.dumps({"session:s1": ["window:old"]}))
+        r = self.mux("register-session", "session:s1", str(wt), "--window", "window:new")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("window:old, which is still open", r.stderr)
+        self.assertEqual(self.mux("session-record", "window:old").returncode, 0)
+        self.assertNotEqual(self.mux("session-record", "window:new").returncode, 0)
+        # Can't tell (a session's tabs can't be listed): refuse too.
+        self.env["REX_SESSIONS"] = "session:s1,session:s2"
+        r = self.mux("register-session", "session:s1", str(wt), "--window", "window:new")
+        self.assertIn("can't list Rex tabs", r.stderr)
+        # A close in progress keeps its record.
+        self.env["REX_SESSIONS"] = "session:s1"
+        self.env["REX_WINDOWS"] = json.dumps({"session:s1": []})
+        self.mux("register-session", "window:old", "--closing")
+        r = self.mux("register-session", "session:s1", str(wt), "--window", "window:new")
+        self.assertIn("is being closed", r.stderr)
+
+    def test_rex_failed_record_write_keeps_the_old_binding(self):
+        # C2: stage and publish the new record before dropping the old one.
+        self.env["XDG_STATE_HOME"] = str(self.root / "state")
+        wt = self.git_worktree()
+        self.mux("register-session", "session:s1", str(wt), "--window", "window:old")
+        fail_bin = self.root / "failbin"
+        fail_bin.mkdir()
+        (fail_bin / "mktemp").write_text("#!/bin/sh\nexit 1\n")
+        (fail_bin / "mktemp").chmod(0o755)
+        r = self.mux("register-session", "session:s1", str(wt), "--window", "window:new",
+                     env={"PATH": f"{fail_bin}:{self.env['PATH']}"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.mux("session-record", "window:old").returncode, 0)
+        self.assertNotEqual(self.mux("session-record", "window:new").returncode, 0)
+
+    def test_rex_record_changes_are_serialized(self):
+        self.env["XDG_STATE_HOME"] = str(self.root / "state")
+        wt = self.git_worktree()
+        self.mux("register-session", "session:s1", str(wt), "--window", "window:w1")
+        lock = self.root / "state/ai-kit/rex-sessions/.lock"
+        self.assertFalse(lock.exists())  # released after each change
+        lock.mkdir()
+        r = self.mux("register-session", "window:w1", "--closing")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("locked", r.stderr)
+        self.assertTrue(lock.exists())  # someone else's lock is left alone
+        lock.rmdir()
+        self.assertEqual(self.mux("register-session", "window:w1", "--closing").returncode, 0)
 
     def test_rex_tab_record_reregistering_keeps_closing_and_refuses_rebinding(self):
         self.env["XDG_STATE_HOME"] = str(self.root / "state")

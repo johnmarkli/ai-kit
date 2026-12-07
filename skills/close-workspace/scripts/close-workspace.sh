@@ -122,7 +122,7 @@ else
   # directory the caller happens to be in. For an unrecorded tab (opened by hand),
   # suggest the caller's own task worktree, but only the user may confirm the pair.
   if ! REC="$(bash "$MUX" session-record "$WS" 2>/dev/null)"; then
-    cand="<worktree>"
+    cand=""
     if [ "$WS" = "$MY_WS" ] && top="$(git rev-parse --show-toplevel 2>/dev/null)" &&
        [ "$(git -C "$top" rev-parse --path-format=absolute --git-common-dir)" != \
          "$(git -C "$top" rev-parse --path-format=absolute --git-dir)" ]; then
@@ -131,9 +131,17 @@ else
         *) cand="$(cd "$top" && pwd -P)" ;;
       esac
     fi
-    die "Rex tab $WS (\"$LABEL\") has no recorded worktree: it wasn't opened by start-task-agent.
+    if [ -n "$cand" ]; then
+      printf -v fix '%q ' bash "$MUX" register-session "$tab_session" "$cand" --window "$WS"
+      die "Rex tab $WS (\"$LABEL\") has no recorded worktree: it wasn't opened by start-task-agent.
 Nothing changed. If $cand is this task's worktree, confirm with the user, then record it and re-run:
-  bash $MUX register-session $tab_session $cand --window $WS"
+  ${fix% }"
+    fi
+    printf -v fix '%q ' bash "$MUX" register-session "$tab_session"
+    die "Rex tab $WS (\"$LABEL\") has no recorded worktree: it wasn't opened by start-task-agent.
+Nothing changed. Find the worktree this tab works in and confirm it with the user, then record it
+(append the worktree path, quoted) and re-run:
+  ${fix% } <WORKTREE> --window $WS"
   fi
   WT="$(jq -r '.worktree // ""' <<<"$REC")"
   REC_BRANCH="$(jq -r '.branch // ""' <<<"$REC")"
