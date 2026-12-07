@@ -57,7 +57,9 @@ FAKE += r"""elif name == 'rex':
     idle = f'{border}\n\n{border}\n~/wt\nstats\n'
     working = f'\u283c Working... (esc to interrupt)\n{idle}'
     if a[:2] == ['session', 'inspect']:
-        print(json.dumps({'session_id': 'session:s9', 'label': 'TST-1 thing'}))
+        target = a[2] if len(a) > 2 else ''
+        sid = cfg.get('rex_my_session', 'session:mine') if target.startswith('block:') else target
+        print(json.dumps({'session_id': sid, 'label': 'TST-1 thing'}))
     elif a[:2] == ['block', 'ls']:
         print(json.dumps({'blocks': [{'block_id': b, 'label': 'shell',
                                       'creator_name': 'com.superlogical.terminal'}
@@ -70,7 +72,8 @@ FAKE += r"""elif name == 'rex':
     elif a[:2] == ['do', 'com.superlogical.terminal.title']:
         print(json.dumps({'title': '\u03c0 - wt', 'owner': {'pid': int(os.environ['OWNER_PID'])}}))
     elif a[:1] == ['kill']:
-        pass
+        if cfg.get('rex_kill_fails'):
+            sys.exit(1)
     else:
         sys.exit(2)
 """
@@ -392,7 +395,7 @@ class CloseWorkspaceTests(unittest.TestCase):
 
     # --- Rex ----------------------------------------------------------------
 
-    def use_rex(self, blocks=None, record=True, worktree=None):
+    def use_rex(self, blocks=None, record=True, worktree=None, branch=None):
         for key in ("HERDR_ENV", "HERDR_WORKSPACE_ID", "HERDR_PANE_ID"):
             self.env.pop(key)
         state = Path(self.temp.name) / "state"
@@ -401,19 +404,21 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.cfg["rex_blocks"] = blocks or {"block:self": "working", "block:peer": "idle"}
         self.record = state / "ai-kit" / "rex-sessions" / "session_s9.json"
         if record:  # what start-task-agent writes for the session it created
-            self.record.parent.mkdir(parents=True)
+            self.record.parent.mkdir(parents=True, mode=0o700)
             self.record.write_text(json.dumps(
                 {"session_id": "session:s9",
-                 "worktree": os.path.realpath(worktree or self.wt)}))
+                 "worktree": os.path.realpath(worktree or self.wt),
+                 "branch": branch or self.branch}))
 
-    def run_rex(self, *extra, cwd=None):
+    def run_rex(self, *extra, cwd=None, workspace="session:s9"):
         self.cfg_path.write_text(json.dumps(self.cfg))
-        r = subprocess.run(["bash", str(SCRIPT), *extra], env=self.env, cwd=cwd or self.wt,
+        ws = ["--workspace", workspace] if workspace else []
+        r = subprocess.run(["bash", str(SCRIPT), *ws, *extra], env=self.env, cwd=cwd or self.wt,
                            text=True, capture_output=True, check=False)
         out = json.loads(r.stdout) if r.stdout.strip().startswith("{") else None
         return r, out
 
-    def assert_untouched(self):
+    def assert_rex_untouched(self):
         self.assertTrue(self.wt.exists())
         self.assertFalse(any(c[:2] == ["rex", "kill"] for c in self.calls()))
 
@@ -432,18 +437,26 @@ class CloseWorkspaceTests(unittest.TestCase):
         r, _ = self.run_rex("--execute")
         self.assertEqual(r.returncode, 1)
         self.assertIn("no recorded worktree", r.stderr)
-        self.assert_untouched()
+        self.assert_rex_untouched()
 
     def test_rex_refuses_worktree_that_disagrees_with_the_record(self):
         # R1: from worktree A, never remove A while ending session B (recorded for C).
         other = Path(self.temp.name) / "other-wt"
         git(self.repo, "worktree", "add", "-q", "-b", f"{self.branch}-other", str(other))
-        self.use_rex(worktree=other)
+        self.use_rex(worktree=other, branch=f"{self.branch}-other")
         r, _ = self.run_rex("--worktree", str(self.wt), "--execute")
         self.assertEqual(r.returncode, 1)
         self.assertIn("doesn't match", r.stderr)
-        self.assert_untouched()
+        self.assert_rex_untouched()
         self.assertTrue(other.exists())
+
+    def test_rex_refuses_checkout_recreated_for_another_branch(self):
+        # T1: same path, different checkout: the record's branch no longer matches.
+        self.use_rex(branch="someone/else")
+        r, _ = self.run_rex("--execute")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("was recorded for someone/else", r.stderr)
+        self.assert_rex_untouched()
 
     def test_rex_matching_worktree_flag_is_accepted(self):
         self.use_rex()
@@ -451,7 +464,7 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.assertEqual((r.returncode, out["status"]), (0, "ready"), r.stderr)
 
     def test_rex_refuses_recorded_main_checkout(self):
-        self.use_rex(worktree=self.repo)
+        self.use_rex(worktree=self.repo, branch="main")
         r, _ = self.run_rex("--execute")
         self.assertEqual(r.returncode, 1)
         self.assertIn("main checkout", r.stderr)
@@ -467,9 +480,9 @@ class CloseWorkspaceTests(unittest.TestCase):
                 r, out = self.run_rex("--execute")
                 self.assertEqual(r.returncode, 3, r.stderr)
                 self.assertTrue(any("block:peer" in b for b in out["blockers"]), out["blockers"])
-                self.assert_untouched()
+                self.assert_rex_untouched()
 
-    def test_rex_execute_removes_worktree_record_then_kills_session_last(self):
+    def test_rex_execute_other_session_kills_then_unregisters(self):
         self.use_rex()
         r, out = self.run_rex("--execute")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -478,6 +491,40 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.assertFalse(self.record.exists())
         rex_calls = [c for c in self.calls() if c[0] == "rex"]
         self.assertEqual(rex_calls[-1], ["rex", "kill", "session:s9"])
+
+    def test_rex_failed_kill_keeps_record_and_a_rerun_finishes(self):
+        # T4: the worktree is gone but the session lives; the record must survive.
+        self.use_rex()
+        self.cfg["rex_kill_fails"] = True
+        r, out = self.run_rex("--execute")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIsNone(out)  # no "closed" report
+        self.assertIn("re-run to finish", r.stderr)
+        self.assertFalse(self.wt.exists())
+        record = json.loads(self.record.read_text())
+        self.assertTrue(record["closing"])
+        # Re-run: checks panes again, ends the session, drops the record.
+        self.cfg["rex_kill_fails"] = False
+        self.log.unlink()
+        r, out = self.run_rex("--execute", cwd=self.repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(out["status"], "closed")
+        self.assertIn("already removed", " ".join(out["notes"]))
+        self.assertFalse(self.record.exists())
+        self.assertEqual([c for c in self.calls() if c[0] == "rex"][-1],
+                         ["rex", "kill", "session:s9"])
+
+    def test_rex_own_session_reports_before_ending_itself(self):
+        self.use_rex()
+        self.cfg["rex_my_session"] = "session:s9"
+        r, out = self.run_rex("--execute")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(out["status"], "closed")
+        # Ending our own session ends this process, so the record (marked closing) is
+        # still there; the session id is never reused.
+        self.assertTrue(json.loads(self.record.read_text())["closing"])
+        self.assertEqual([c for c in self.calls() if c[0] == "rex"][-1],
+                         ["rex", "kill", "session:s9"])
 
 if __name__ == "__main__":
     unittest.main()

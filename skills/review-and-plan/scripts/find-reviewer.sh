@@ -33,7 +33,9 @@ rex_identity_ok() {  # PANE RUN_DIR TITLE AGENT
   jq -e --arg pane "$1" --arg ws "$WS" --arg cwd "$PWD" \
     '.pane_id == $pane and .backend == "rex" and .workspace_id == $ws and .cwd == $cwd' \
     >/dev/null 2>&1 <<<"$meta" || return 1
-  [[ "$4" != pi || "$3" = "π - ${PWD##*/}" ]]
+  # pi titles "π - <folder>", or "π - <session name> - <folder>" when named. Supporting
+  # evidence only: the reviewer.json identity above is the actual check.
+  [[ "$4" != pi || "$3" = "π - ${PWD##*/}" || ( "$3" == "π - "* && "$3" == *" - ${PWD##*/}" ) ]]
 }
 
 reusable=() busy=() stopped=()

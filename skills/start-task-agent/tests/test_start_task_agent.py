@@ -70,6 +70,7 @@ class StartTaskAgentRexTests(unittest.TestCase):
         record = json.loads((state / "ai-kit/rex-sessions/session_t1.json").read_text())
         self.assertEqual(record["session_id"], "session:t1")
         self.assertEqual(record["worktree"], os.path.realpath(out["worktree"]))
+        self.assertEqual(record["branch"], "me/get-1-demo")
 
     def test_failed_rex_launch_keeps_worktree_and_explains_recovery(self):
         result = self.run_script()

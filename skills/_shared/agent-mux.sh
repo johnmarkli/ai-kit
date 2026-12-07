@@ -25,8 +25,8 @@
 #   agent-mux.sh label PANE TEXT                # set a pane's label
 #   agent-mux.sh workspace                      # current workspace / Rex session id
 #   agent-mux.sh close-workspace WORKSPACE      # close a workspace / end a Rex session
-#   agent-mux.sh register-session SESSION WORKTREE | session-worktree SESSION |
-#                unregister-session SESSION     # Rex only: session -> worktree record
+#   agent-mux.sh register-session SESSION (WORKTREE | --closing) | session-record SESSION |
+#                unregister-session SESSION     # Rex only: session -> worktree+branch record
 #
 # Rex has no agent detection. A pane counts as pi only while its terminal title
 # starts with "π" and the process that set that title is still running; pi's live
@@ -429,22 +429,47 @@ case "$sub" in
           done | jq -sc '.' ;;
     esac ;;
 
-  register-session|session-worktree|unregister-session)
+  register-session|session-record|unregister-session)
     # Rex doesn't know which worktree a session was created for, so start-task-agent
-    # records it here and close-workspace refuses sessions without a matching record.
+    # records {session, worktree, branch} here and close-workspace refuses sessions
+    # without a matching record. The folder must be private and ours (no symlinks).
     [[ "$BACKEND" = rex ]] || die "$sub: Rex only"
     sid="${1:?$sub: SESSION required}"
-    reg_dir="${XDG_STATE_HOME:-$HOME/.local/state}/ai-kit/rex-sessions"
+    parent="${XDG_STATE_HOME:-$HOME/.local/state}/ai-kit"
+    reg_dir="$parent/rex-sessions"
     reg="$reg_dir/${sid//[^A-Za-z0-9._-]/_}.json"
+    if [[ "$sub" = register-session ]]; then (umask 077; mkdir -p "$reg_dir"); fi
+    if [[ -e "$reg_dir" || -L "$reg_dir" ]]; then
+      [[ ! -L "$parent" && ! -L "$reg_dir" && -d "$reg_dir" && -O "$reg_dir" ]] ||
+        die "session records folder isn't a real directory owned by you: $reg_dir"
+      [[ -n "$(find "$reg_dir" -maxdepth 0 -perm 700)" ]] ||
+        die "session records folder isn't private (0700): $reg_dir"
+    fi
+    [[ ! -L "$reg" ]] || die "session record is a symlink: $reg"
     case "$sub" in
       register-session)
-        wt="$(cd "${2:?register-session: WORKTREE required}" && pwd -P)" || die "no such worktree: $2"
-        mkdir -p "$reg_dir"
-        jq -n --arg s "$sid" --arg w "$wt" '{session_id:$s, worktree:$w, created_at:(now | todate)}' \
-          > "$reg.tmp" && mv "$reg.tmp" "$reg" ;;
-      session-worktree)
+        # --closing marks a close in progress (worktree may be gone), see close-workspace.
+        closing=false; [[ "${2:-}" != --closing ]] || closing=true
+        if [[ $closing = true ]]; then
+          rec="$(jq -c --arg s "$sid" 'select(.session_id == $s)' "$reg" 2>/dev/null)" ||
+            die "no record to mark closing for $sid"
+          [[ -n "$rec" ]] || die "no record to mark closing for $sid"
+          new="$(jq -c '. + {closing: true}' <<<"$rec")"
+        else
+          wt="$(cd "${2:?register-session: WORKTREE required}" && pwd -P)" || die "no such worktree: $2"
+          branch="$(git -C "$wt" symbolic-ref --short -q HEAD)" || die "worktree has no branch: $wt"
+          if [[ -e "$reg" ]]; then
+            old="$(jq -r '.worktree // ""' "$reg" 2>/dev/null)"
+            [[ "$old" = "$wt" ]] || die "$sid is already recorded for another worktree: $old"
+          fi
+          new="$(jq -nc --arg s "$sid" --arg w "$wt" --arg b "$branch" \
+                 '{session_id:$s, worktree:$w, branch:$b, created_at:(now | todate)}')"
+        fi
+        tmp="$(mktemp "$reg_dir/.record.XXXXXX")"
+        printf '%s\n' "$new" > "$tmp" && mv -f "$tmp" "$reg" ;;
+      session-record)
         [[ -r "$reg" ]] || die "no recorded worktree for $sid"
-        jq -er --arg s "$sid" 'select(.session_id == $s) | .worktree' "$reg" ;;
+        jq -ec --arg s "$sid" 'select(.session_id == $s)' "$reg" || die "no recorded worktree for $sid" ;;
       unregister-session) rm -f "$reg" ;;
     esac ;;
 

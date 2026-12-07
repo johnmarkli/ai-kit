@@ -191,6 +191,13 @@ class FindReviewerTests(unittest.TestCase):
                 self.assertEqual((out["status"], out["pane_id"]), ("none", None))
                 self.env.update(HERDR_ENV="1", HERDR_PANE_ID="w1:p1")  # reset for find_rex
 
+    def test_rex_accepts_named_pi_session_title(self):
+        # T2: pi titles a named session "π - <name> - <folder>".
+        self.rex_reviewer("RexNamed1", "block:ours")
+        self.env["PI_TITLE"] = "\u03c0 - review of PR 8 - repo"
+        out = self.find_rex([("block:ours", "review-and-plan RexNamed1")])
+        self.assertEqual((out["status"], out["pane_id"]), ("reusable", "block:ours"))
+
     def test_rex_rejects_pi_titled_for_another_folder(self):
         # A repurposed block: pi now runs elsewhere, under the old label.
         self.rex_reviewer("RexMoved1", "block:ours")

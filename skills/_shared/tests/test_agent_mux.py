@@ -376,17 +376,57 @@ class AgentMuxTests(unittest.TestCase):
 
     # --- session records, panes, labels -----------------------------------------
 
+    def git_worktree(self, name="wt", branch="me/task"):
+        wt = self.root / name
+        subprocess.run(["git", "init", "-q", "-b", branch, str(wt)], check=True)
+        return wt
+
     def test_rex_session_record_roundtrip(self):
         self.env["XDG_STATE_HOME"] = str(self.root / "state")
-        wt = self.root / "wt"
-        wt.mkdir()
-        self.assertEqual(self.mux("session-worktree", "session:s1").returncode, 1)
+        wt = self.git_worktree()
+        self.assertEqual(self.mux("session-record", "session:s1").returncode, 1)
         self.assertEqual(self.mux("register-session", "session:s1", str(wt)).returncode, 0)
-        got = self.mux("session-worktree", "session:s1")
-        self.assertEqual(got.stdout.strip(), os.path.realpath(wt))
-        self.assertEqual(self.mux("session-worktree", "session:s2").returncode, 1)
+        rec = json.loads(self.mux("session-record", "session:s1").stdout)
+        self.assertEqual((rec["worktree"], rec["branch"]), (os.path.realpath(wt), "me/task"))
+        folder = self.root / "state/ai-kit/rex-sessions"
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.mux("register-session", "session:s1", "--closing").returncode, 0)
+        self.assertTrue(json.loads(self.mux("session-record", "session:s1").stdout)["closing"])
+        self.assertEqual(self.mux("session-record", "session:s2").returncode, 1)
         self.mux("unregister-session", "session:s1")
-        self.assertEqual(self.mux("session-worktree", "session:s1").returncode, 1)
+        self.assertEqual(self.mux("session-record", "session:s1").returncode, 1)
+        self.assertEqual([p.name for p in folder.iterdir()], [])  # no temp files left
+
+    def test_rex_session_record_refuses_rebinding(self):
+        self.env["XDG_STATE_HOME"] = str(self.root / "state")
+        a, b = self.git_worktree("a"), self.git_worktree("b")
+        self.assertEqual(self.mux("register-session", "session:s1", str(a)).returncode, 0)
+        again = self.mux("register-session", "session:s1", str(a))
+        self.assertEqual(again.returncode, 0, again.stderr)
+        result = self.mux("register-session", "session:s1", str(b))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("already recorded for another worktree", result.stderr)
+
+    def test_rex_session_record_refuses_unsafe_storage(self):
+        wt = self.git_worktree()
+        # A symlinked records folder (e.g. pointing somewhere shared) is refused...
+        real = self.root / "elsewhere"
+        real.mkdir(mode=0o700)
+        state = self.root / "state1"
+        (state / "ai-kit").mkdir(parents=True)
+        (state / "ai-kit/rex-sessions").symlink_to(real)
+        result = self.mux("register-session", "session:s1", str(wt),
+                          env={"XDG_STATE_HOME": str(state)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("isn't a real directory", result.stderr)
+        # ...and so is one others can read or write.
+        state = self.root / "state2"
+        (state / "ai-kit/rex-sessions").mkdir(parents=True)
+        (state / "ai-kit/rex-sessions").chmod(0o755)
+        result = self.mux("register-session", "session:s1", str(wt),
+                          env={"XDG_STATE_HOME": str(state)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("isn't private", result.stderr)
 
     def test_session_record_is_rex_only(self):
         self.env.pop("REX_BLOCK")
