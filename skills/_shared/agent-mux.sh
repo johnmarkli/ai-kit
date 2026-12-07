@@ -84,14 +84,26 @@ rex_pi_running() {
 # byte-wise in non-UTF-8 locales too.
 is_border() { grep -qE '^[[:space:]]*(─){2,}(.*(─){2,})?[[:space:]]*$' <<<"$1"; }
 
+# The editor's upper border: same width as the lower one (pi draws both across the
+# editor), or labelled ("── ⠼ Working ──"). A shorter or longer plain divider is
+# just text, e.g. the last line of a draft. Comparing with whitespace removed and
+# testing "plain" by stripping ─ bytes works the same in any locale.
+is_upper_border() {
+  local line="$1" lower="$2"
+  is_border "$line" || return 1
+  [[ -n "${line//[─[:space:]]/}" ]] && return 0
+  [[ "${line//[[:space:]]/}" = "${lower//[[:space:]]/}" ]]
+}
+
 # stdin: screen text; prints working | blocked | idle | draft | editor | unknown.
 #   idle   = empty editor (borders adjacent once blank lines are dropped)
 #   draft  = idle with unsent text in the editor (status reports it as idle)
-#   editor = pi's lower border is present but nothing more is known
-# With "editor-only" as $1, stop after confirming the lower border: used after
-# pasting, when the editor holds our own text and must not be read as a dialog.
+#   editor = (editor-only mode) pi's editor framed by both borders and showing the
+#            paste: "[paste #…]" or NEEDLE between them
+# With "editor-only NEEDLE", used after pasting: the editor holds our own text, so
+# it isn't read as a dialog; instead the paste itself must be visible in the editor.
 rex_ui_state() {
-  local lines=() l n i lower=-1 upper=-1
+  local lines=() l n i lower=-1 upper=-1 mode="${1:-}" needle="${2:-}"
   while IFS= read -r l; do [[ "$l" =~ ^[[:space:]]*$ ]] || lines+=("$l"); done
   n=${#lines[@]}
   # The lower border is followed only by pi's footer (a few lines).
@@ -99,15 +111,24 @@ rex_ui_state() {
     if is_border "${lines[i]}"; then lower=$i; break; fi
   done
   (( lower > 0 )) || { echo unknown; return; }
-  [[ "${1:-}" = editor-only ]] && { echo editor; return; }
+  # The upper border may sit far above a long draft, so search the whole screen.
+  for (( i = lower - 1; i >= 0; i-- )); do
+    if is_upper_border "${lines[i]}" "${lines[lower]}"; then upper=$i; break; fi
+  done
+  if [[ "$mode" = editor-only ]]; then
+    if (( upper >= 0 )); then
+      for (( i = upper + 1; i < lower; i++ )); do
+        if [[ "${lines[i]}" == *"[paste #"* || ( -n "$needle" && "${lines[i]}" == *"$needle"* ) ]]; then
+          echo editor; return
+        fi
+      done
+    fi
+    echo unknown; return
+  fi
   # A dialog replaces the editor; its key help sits directly above the lower border.
   if grep -qiE '↑↓ navigate|enter (to )?select|esc(ape)?/ctrl\+c (to )?cancel' <<<"${lines[lower-1]}"; then
     echo blocked; return
   fi
-  # The upper border may sit far above a long draft, so search the whole screen.
-  for (( i = lower - 1; i >= 0; i-- )); do
-    if is_border "${lines[i]}"; then upper=$i; break; fi
-  done
   (( upper >= 0 )) || { echo unknown; return; }
   if grep -q 'Working' <<<"${lines[upper]}" ||
      { (( upper > 0 )) && grep -qE \
@@ -121,12 +142,12 @@ rex_ui_state() {
   fi
 }
 
-# rex_state PANE [editor-only]: raw UI state, or unknown/gone when pi isn't running.
+# rex_state PANE [editor-only NEEDLE]: raw UI state, or unknown/gone when pi isn't running.
 rex_state() {
   local screen
   screen="$(rex_screen "$1")" || { echo gone; return; }
   rex_pi_running "$1" || { echo unknown; return; }
-  rex_ui_state "${2:-}" <<<"$screen"
+  rex_ui_state "${2:-}" "${3:-}" <<<"$screen"
 }
 
 rex_status() {
@@ -279,10 +300,16 @@ case "$sub" in
         # Bracketed paste keeps newlines inside one prompt instead of submitting early.
         { printf '\033[200~'; cat -- "$file"; printf '\033[201~'; } | rexb "$pane" send
         sleep 0.5
-        # The editor now holds our text, so only confirm pi and its editor are still there.
-        s="$(rex_state "$pane" editor-only)"
+        # The editor now holds our text, so don't read it as a dialog; instead require
+        # the paste to be visible in pi's editor: pi's "[paste #N …]" placeholder, or
+        # the start of the prompt's last line (a new screen line, so wrapping can't
+        # split its first characters).
+        needle="$(grep -v '^[[:space:]]*$' "$file" | tail -n 1)"
+        needle="${needle#"${needle%%[![:space:]]*}"}"
+        needle="${needle:0:20}"
+        s="$(rex_state "$pane" editor-only "$needle")"
         [[ "$s" = editor ]] ||
-          die "prompt: $pane became $s after pasting; Enter was not pressed, inspect it"
+          die "prompt: $pane no longer shows the pasted text in pi's editor ($s); Enter was not pressed, inspect it"
         rexb "$pane" send-key enter
         if [[ -n "$wait_ms" ]]; then
           # Give the agent up to 20s to pick the prompt up; very fast replies may

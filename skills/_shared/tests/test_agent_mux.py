@@ -203,10 +203,24 @@ class AgentMuxTests(unittest.TestCase):
 
     # --- Rex prompt -------------------------------------------------------
 
-    def write_prompt(self):
+    def write_prompt(self, text="line one\nline two\n"):
         prompt = self.root / "prompt.md"
-        prompt.write_text("line one\nline two\n")
+        prompt.write_text(text)
         return prompt
+
+    def screen_after_paste(self, editor):
+        """Make captures after the first send show EDITOR inside pi's editor frame."""
+        for stale in (self.log, Path(f"{self.log}.sent")):
+            stale.unlink(missing_ok=True)
+        after = self.root / "after.txt"
+        after.write_text(f"{BORDER}\n{editor}\n{BORDER}\n{FOOTER}" if editor is not None else "")
+        self.env["SCREEN_AFTER_SEND"] = str(after)
+        return after
+
+    def assert_no_enter(self, result, message):
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(message, result.stderr)
+        self.assertFalse(any(c[1] == "send-key" for c in self.calls()))
 
     def test_rex_prompt_refuses_unless_idle(self):
         self.env["TITLE"] = "zsh"
@@ -216,25 +230,47 @@ class AgentMuxTests(unittest.TestCase):
         self.assertFalse(any(c[:2] in (["rex", "send"], ["rex", "send-key"]) for c in self.calls()))
 
     def test_rex_prompt_refuses_to_append_to_an_existing_draft(self):
-        self.screen.write_text(f"{BORDER}\nleft over from a failed attempt\n{BORDER}\n{FOOTER}")
-        result = self.mux("prompt", "block:b1", str(self.write_prompt()))
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("unsent text", result.stderr)
-        self.assertFalse(any(c[1] in ("send", "send-key") for c in self.calls()))
+        for draft in ("left over from a failed attempt",
+                      "notes\n" + "─" * 12,          # draft ending in a short divider (P2)
+                      "notes\n" + "─" * 40):         # ...or a longer one
+            with self.subTest(draft=draft[-14:]):
+                self.log.unlink(missing_ok=True)
+                self.screen.write_text(f"{BORDER}\n{draft}\n{BORDER}\n{FOOTER}")
+                result = self.mux("prompt", "block:b1", str(self.write_prompt()))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("unsent text", result.stderr)
+                self.assertFalse(any(c[1] in ("send", "send-key") for c in self.calls()))
+
+    def test_rex_labelled_working_border_still_counts(self):
+        self.assert_screen(WORKING_BORDER_UI, "working")
 
     def test_rex_prompt_submits_whatever_the_pasted_text_looks_like(self):
-        after = self.root / "after.txt"
-        for editor in ("line one\nPress Enter to select an option",   # shown in full
-                       "".join(f"line {i}\n" for i in range(20)),     # long, upper border far up
-                       "[paste #1 +16 lines]"):                        # pi collapses big pastes
-            with self.subTest(editor=editor[:20]):
-                for extra in (self.log, Path(f"{self.log}.sent")):
-                    extra.unlink(missing_ok=True)
-                after.write_text(f"{BORDER}\n{editor}\n{BORDER}\n{FOOTER}")
-                self.env["SCREEN_AFTER_SEND"] = str(after)
-                result = self.mux("prompt", "block:b1", str(self.write_prompt()))
+        long_text = "".join(f"line {i}\n" for i in range(20))
+        for text, editor in (
+            ("line one\nPress Enter to select an option\n",            # shown in full
+             "line one\nPress Enter to select an\noption"),            # (wrapped by pi)
+            (long_text, long_text.rstrip("\n")),                        # upper border far up
+            (long_text, "[paste #1 +20 lines]"),                         # pi collapses big pastes
+        ):
+            with self.subTest(editor=editor[:24]):
+                self.screen_after_paste(editor)
+                result = self.mux("prompt", "block:b1", str(self.write_prompt(text)))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.calls()[-1][-1], "enter")
+
+    def test_rex_prompt_no_enter_when_a_selector_appears_after_paste(self):
+        # P1: a selector shares the lower border and footer with the editor.
+        self.screen_after_paste(None).write_text(MODEL_DIALOG_UI)
+        result = self.mux("prompt", "block:b1", str(self.write_prompt()))
+        self.assert_no_enter(result, "Enter was not pressed")
+        self.screen_after_paste(None).write_text(CWD_DIALOG_UI)
+        result = self.mux("prompt", "block:b1", str(self.write_prompt()))
+        self.assert_no_enter(result, "Enter was not pressed")
+
+    def test_rex_prompt_no_enter_when_editor_shows_other_text(self):
+        self.screen_after_paste("something else entirely")
+        result = self.mux("prompt", "block:b1", str(self.write_prompt()))
+        self.assert_no_enter(result, "Enter was not pressed")
 
     def test_rex_prompt_does_not_press_enter_if_pane_changes_after_paste(self):
         after = self.root / "after.txt"
@@ -247,6 +283,7 @@ class AgentMuxTests(unittest.TestCase):
         self.assertFalse(any(c[1] == "send-key" for c in self.calls()))
 
     def test_rex_prompt_sends_one_bracketed_paste_then_enter(self):
+        self.screen_after_paste("line one\nline two")
         result = self.mux("prompt", "block:b1", str(self.write_prompt()))
         self.assertEqual(result.returncode, 0, result.stderr)
         sends = [c for c in self.calls() if c[1] in ("send", "send-key")]
