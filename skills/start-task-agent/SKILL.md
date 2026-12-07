@@ -1,6 +1,6 @@
 ---
 name: start-task-agent
-description: Hand a task off to a fresh agent in its own git worktree + herdr workspace or Rex session, launched via `run-agent --profile <p>` and seeded with a written context/plan prompt. Use when the user says "spin up an agent for this", "start an agent on GET-1234", "new worktree and workspace for this ticket", "hand this off to another agent", or asks to kick off a ticket in parallel. Requires running inside herdr (HERDR_ENV=1) or Rex (REX_BLOCK).
+description: Hand a task off to a fresh agent in its own git worktree + herdr workspace or Rex session, launched via `run-agent --profile <p>` and seeded with a written context/plan prompt; under Rex it can instead open a named tab in an existing session that fits the task. Use when the user says "spin up an agent for this", "start an agent on GET-1234", "new worktree and workspace for this ticket", "hand this off to another agent", or asks to kick off a ticket in parallel. Requires running inside herdr (HERDR_ENV=1) or Rex (REX_BLOCK).
 ---
 
 # Start Task Agent
@@ -8,7 +8,7 @@ description: Hand a task off to a fresh agent in its own git worktree + herdr wo
 This skill turns a task into an isolated, running agent session:
 
 - a new branch and git worktree based on the latest remote default branch
-- a herdr workspace (or Rex session) for that worktree
+- a herdr workspace (or Rex session) for that worktree, or, under Rex, a named tab in an existing session that fits the task
 - `run-agent --profile <p>` launched in the workspace's pane with a prompt file you write
 
 The mechanical part is `scripts/start-task-agent.sh`, next to this file. Your job is the **prompt**: the new agent starts cold, so good context decides the outcome.
@@ -23,7 +23,19 @@ The mechanical part is `scripts/start-task-agent.sh`, next to this file. Your jo
 - **Profile:** use the user's choice, or pick from `run-agent --list-profiles` by matching the repo (e.g. `~/indigo/*` → `indigo`). If it's unclear, ask.
 - **Source material:** fetch the ticket in full (Linear `linear_get_issue`, `gh issue view`, Slack thread, etc.). Include the comments, not just the title.
 - **Branch name:** follow the repo convention. For a Linear ticket, use its `branchName`, or a shorter `<user>/<ticket-lower>-<slug>`. Check that it doesn't already exist.
-- **Workspace label:** `<TICKET-ID> <3-5 word desc>`, e.g. `GET-4050 fix appt dedupe`. This is the herdr workspace / Rex session name, so keep it short (≤ ~40 chars), lowercase the description, and keep the ticket ID uppercase. With no ticket, use just the short description.
+- **Workspace label:** `<TICKET-ID> <3-5 word desc>`, e.g. `GET-4050 fix appt dedupe`. This is the herdr workspace / Rex session name (or Rex tab name, see below), so keep it short (≤ ~40 chars), lowercase the description, and keep the ticket ID uppercase. With no ticket, use just the short description.
+- **Rex only: reuse a session?** Run `rex ls --json` and check whether an existing session
+  fits the task. Sessions are often named for an area or project (e.g. `scheduling indy`,
+  `physician comms`), and a ticket in that area belongs there as a new tab. Rules:
+  - One clear match (session label names the ticket's area, project, or feature) → use it
+    with `--session <session_id>`. The tab gets the workspace label.
+  - Several plausible matches, or a weak one → ask the user (list the candidates plus
+    "new session").
+  - No match → omit `--session`; a new session is created as before.
+  - Never pick another task's session (labelled `<TICKET-ID> …`, created by this skill);
+    the script refuses those because closing that task ends its whole session.
+  - The user naming a session (or "new session") always wins.
+  - herdr has no equivalent; it always gets a new workspace.
 
 ## 2. Write the prompt file
 Write it to `/tmp/<branch-with-slashes-as-dashes>/prompt.md`. Use this template and keep it tight:
@@ -74,15 +86,19 @@ Options:
 - `--agent pi|claude|omp` (default `pi`)
 - `--remote` (default: `fork` if that remote exists, else `origin`)
 - `--base <ref>` (default: `<remote>/<default-branch>`)
-- `--focus` (switch to the new workspace)
+- `--session <id|label>` (Rex only: open a new tab named `--label` in that existing session instead of a new session; see step 1)
+- `--focus` (switch to the new workspace; with `--session`, make the tab active and show the session)
 - `--dry-run` (print what would run, including the resolved label)
 - `--label` is optional: it defaults to a name built from the branch (`johnli/get-4050-fix-appt-dedupe` → `GET-4050 fix appt dedupe`). Pass it explicitly when the branch slug reads badly.
 
-The script prints JSON with `backend`, `workspace_id`, `label`, `pane_id`, `worktree`, `branch`, and `base_sha`.
+The script prints JSON with `backend`, `workspace_id`, `window_id` (Rex tab mode, else null), `label`, `pane_id`, `worktree`, `branch`, and `base_sha`.
 
 Under herdr, `herdr worktree create` makes the worktree. Under Rex, the script runs
 `git worktree add` into the same layout herdr uses
-(`~/.herdr/worktrees/<repo>/<branch with / as ->`), then opens a Rex session there.
+(`~/.herdr/worktrees/<repo>/<branch with / as ->`), then opens a Rex session there (or,
+with `--session`, a tab in that session). The session (or tab) is recorded with its
+worktree so `close-workspace` can close it later; a tab is recorded by its window id, so
+closing the task closes only that tab.
 
 ## 4. Check startup
 ```bash
@@ -100,13 +116,14 @@ sleep 10; bash "$MUX" read <pane_id> --lines 40
 - **Agent working** (status line visible, tool calls running): done.
 - **Error / shell prompt back:** read the output, fix it, and relaunch with `bash "$MUX" run <pane_id> '<cmd>'`.
 - **Rex launch failed:** the script keeps the worktree and prints a recovery command.
-  Check `rex ls` for the session first; don't recreate the worktree or delete it. A
-  session started by hand isn't recorded for `close-workspace`; record it with
-  `bash "$MUX" register-session <session> <worktree>` once the user confirms the pair.
+  Check `rex ls` (tab mode: `rex window ls -s <session>`) for it first; don't recreate
+  the worktree or delete it. A session or tab started by hand isn't recorded for
+  `close-workspace`; record it with `bash "$MUX" register-session <session> <worktree>`
+  (tab: add `--window <window_id>`) once the user confirms the pair.
 
 ## 5. Report
 Briefly give the user:
-- the workspace ID and label, the pane, the worktree path, and the branch @ base SHA
+- the workspace ID and label (Rex tab mode: "tab `<label>` in session `<session label>`" plus the window ID), the pane, the worktree path, and the branch @ base SHA
 - a one-line summary of what the agent was told, including the checkpoint where it stops for approval
 
 ## Cleanup (when the user asks)

@@ -21,6 +21,11 @@ file. Your job is the judgment checks the script can't see, and the report.
   and the script only closes sessions with that record (`--worktree`, if given, must
   match it). Other sessions are refused: tell the user to close them by hand, or record
   one with `bash "$MUX" register-session <session> <worktree>` after confirming the pair.
+- **Rex tabs:** a task started in an existing session is a tab, recorded by its window
+  id. Target it with `--workspace window:…` (find it with `rex window ls -s <session>`,
+  matching the tab label); run from inside that tab, the script picks it by default.
+  Only that tab's panes are checked and only the tab is closed (`rex window close`);
+  the shared session stays. Ending a session that still holds task tabs is blocked.
 - **Rex** can't see what a non-pi pane is running, so any other pane that isn't pi with
   an empty editor (plain shells included) blocks; the user closes those first.
 - Only linked-worktree workspaces. The script refuses the main checkout and
@@ -72,15 +77,16 @@ Treat each as a blocker when it applies:
   before acting, then
   removes the worktree (no `--force`), deletes the local branch only if the PR isn't
   open, it isn't checked out elsewhere, and it still points at the checked commit,
-  prunes remotes, and closes the workspace (Rex: `rex kill <session>`) **last**. Temp dirs (`/tmp/<branch>`,
+  prunes remotes, and closes the workspace (Rex: `rex kill <session>`, or
+  `rex window close <window>` for a task tab) **last**. Temp dirs (`/tmp/<branch>`,
   `/tmp/<branch-with-dashes>`) are never deleted, since they can be shared across
   workspaces; they're listed in `notes`. Mention them to the user rather than
   deleting them yourself.
 
 ## 4. Report
 Give the closed workspace label, branch, PR (number + state), and what was removed.
-- **Closing your own workspace:** the final close (`herdr workspace close` / `rex kill`)
-  ends this session,
+- **Closing your own workspace:** the final close (`herdr workspace close` / `rex kill` /
+  `rex window close`) ends this session,
   so send the summary *before* running `--execute`, and make `--execute` your last
   tool call. Under Rex its JSON then says `status: closing` (the session ends right
   after); if ending fails, the script exits non-zero and a re-run finishes the close.
@@ -90,6 +96,6 @@ Give the closed workspace label, branch, PR (number + state), and what was remov
 
 ## Rules
 - Never use `--force`, `git branch -D` outside the script, `herdr workspace close
-  --group`, `rex kill` by hand, or manual `rm -rf` of a worktree to get past a blocker.
+  --group`, `rex kill` / `rex window close` by hand, or manual `rm -rf` of a worktree to get past a blocker.
 - Only close workspaces the user asked to close.
 - No PHI or secrets in the report; refer to IDs.

@@ -60,18 +60,23 @@ FAKE += r"""elif name == 'rex':
         target = a[2] if len(a) > 2 else ''
         sid = cfg.get('rex_my_session', 'session:mine') if target.startswith('block:') else target
         print(json.dumps({'session_id': sid, 'label': 'TST-1 thing'}))
+    elif a[:2] == ['window', 'inspect']:
+        print(json.dumps({'window_id': a[2], 'session_id': 'session:s9', 'label': 'TST-2 tab'}))
+    elif a[:2] == ['block', 'inspect']:
+        print(json.dumps({'block': {'window_id': cfg.get('rex_my_window', 'window:elsewhere')}}))
     elif a[:2] == ['block', 'ls']:
+        blocks = cfg['rex_tab_blocks'] if '-w' in argv else cfg['rex_blocks']
         print(json.dumps({'blocks': [{'block_id': b, 'label': 'shell',
                                       'creator_name': 'com.superlogical.terminal'}
-                                     for b in cfg['rex_blocks']]}))
+                                     for b in blocks]}))
     elif a[:1] == ['capture']:
-        state = cfg['rex_blocks'][argv[argv.index('-b') + 1]]
+        state = {**cfg['rex_blocks'], **cfg.get('rex_tab_blocks', {})}[argv[argv.index('-b') + 1]]
         draft = f'{border}\nhalf-typed note\n{border}\n~/wt\nstats\n'
         shell = 'make dev\nserving on :3000\n'
         print({'working': working, 'draft': draft, 'shell': shell}.get(state, idle), end='')
     elif a[:2] == ['do', 'com.superlogical.terminal.title']:
         print(json.dumps({'title': '\u03c0 - wt', 'owner': {'pid': int(os.environ['OWNER_PID'])}}))
-    elif a[:1] == ['kill']:
+    elif a[:1] == ['kill'] or a[:2] == ['window', 'close']:
         if cfg.get('rex_kill_fails'):
             sys.exit(1)
     else:
@@ -417,6 +422,69 @@ class CloseWorkspaceTests(unittest.TestCase):
                            text=True, capture_output=True, check=False)
         out = json.loads(r.stdout) if r.stdout.strip().startswith("{") else None
         return r, out
+
+    def use_rex_tab(self):
+        # start-task-agent opened the task as tab window:t1 in shared session:s9.
+        self.use_rex(record=False)
+        self.tab_record = self.record.parent / "window_t1.json"
+        self.tab_record.parent.mkdir(parents=True, mode=0o700)
+        self.tab_record.write_text(json.dumps(
+            {"session_id": "session:s9", "window_id": "window:t1",
+             "worktree": os.path.realpath(self.wt), "branch": self.branch}))
+        # Other tabs of the shared session are busy; only the task tab's panes count.
+        self.cfg["rex_blocks"] = {"block:self": "working", "block:other": "working",
+                                  "block:agent": "idle"}
+        self.cfg["rex_tab_blocks"] = {"block:agent": "idle"}
+
+    def test_rex_tab_closes_only_its_tab(self):
+        self.use_rex_tab()
+        r, out = self.run_rex(workspace="window:t1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((out["status"], out["workspace_id"], out["label"]),
+                         ("ready", "window:t1", "TST-2 tab"))
+        self.assertEqual(out["actions"][-1], "rex window close window:t1")
+        r, out = self.run_rex("--execute", workspace="window:t1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(out["status"], "closed")
+        self.assertFalse(self.wt.exists())
+        rex_calls = [c for c in self.calls() if c[0] == "rex"]
+        self.assertEqual(rex_calls[-1], ["rex", "window", "close", "-s", "session:s9", "window:t1"])
+        self.assertFalse(any(c[:2] == ["rex", "kill"] for c in rex_calls))
+        self.assertFalse(self.tab_record.exists())
+
+    def test_rex_tab_busy_pane_in_the_tab_blocks(self):
+        self.use_rex_tab()
+        self.cfg["rex_tab_blocks"] = {"block:agent": "working"}
+        r, out = self.run_rex("--execute", workspace="window:t1")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("block:agent", " ".join(out["blockers"]))
+        self.assertTrue(self.wt.exists())
+
+    def test_rex_tab_defaults_to_the_current_recorded_tab(self):
+        self.use_rex_tab()
+        self.cfg["rex_my_window"] = "window:t1"
+        r, out = self.run_rex(workspace=None)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(out["workspace_id"], "window:t1")
+
+    def test_rex_tab_session_record_is_not_the_session(self):
+        # The shared session itself has no record, so it can't be ended through the tab's.
+        self.use_rex_tab()
+        r, _ = self.run_rex("--execute")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("no recorded worktree", r.stderr)
+        self.assert_rex_untouched()
+
+    def test_rex_session_with_task_tabs_is_not_ended(self):
+        self.use_rex()
+        self.cfg["rex_blocks"] = {"block:self": "working"}
+        (self.record.parent / "window_t2.json").write_text(json.dumps(
+            {"session_id": "session:s9", "window_id": "window:t2",
+             "worktree": "/elsewhere", "branch": "me/other"}))
+        r, out = self.run_rex("--execute")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("task tab window:t2", " ".join(out["blockers"]))
+        self.assert_rex_untouched()
 
     def assert_rex_untouched(self):
         self.assertTrue(self.wt.exists())
