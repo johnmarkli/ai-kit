@@ -40,7 +40,10 @@ elif args[:1] == ['capture']:
     border = '\u2500' * 20
     print(f'{border}\n\n{border}\n~/repo\nstats\n', end='')
 elif args[:2] == ['do', 'com.superlogical.terminal.title']:
-    print(json.dumps({'title': '\u03c0 - repo', 'owner': {'pid': int(os.environ['OWNER_PID'])}}))
+    title = os.environ.get('PI_TITLE', '\u03c0 - repo')
+    print(json.dumps({'title': title, 'owner': {'pid': int(os.environ['OWNER_PID'])}}))
+elif args[:2] == ['session', 'inspect']:
+    print(json.dumps({'session_id': 'session:s1'}))
 else:
     sys.exit(2)
 """
@@ -159,12 +162,16 @@ class FindReviewerTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)
 
-    def test_rex_uses_reviewer_json_cwd(self):
-        # Rex reports no pane cwd: the run dir's reviewer.json decides the repo match.
-        ours = self.run_dir("RexOurs1", reviews=[{"head": "abc"}])
-        (ours / "reviewer.json").write_text(json.dumps({"cwd": str(self.repo)}))
-        other = self.run_dir("RexOther1")
-        (other / "reviewer.json").write_text(json.dumps({"cwd": str(self.root / "elsewhere")}))
+    def rex_reviewer(self, run_id, pane, **overrides):
+        d = self.run_dir(run_id, reviews=[{"head": "abc"}])
+        meta = {"pane_id": pane, "backend": "rex", "workspace_id": "session:s1",
+                "cwd": str(self.repo), **overrides}
+        (d / "reviewer.json").write_text(json.dumps(meta))
+        return d
+
+    def test_rex_reuses_reviewer_whose_identity_matches(self):
+        self.rex_reviewer("RexOurs1", "block:ours")
+        self.rex_reviewer("RexOther1", "block:other", cwd=str(self.root / "elsewhere"))
         out = self.find_rex([("block:self", "shell"),
                              ("block:other", "review-and-plan RexOther1"),
                              ("block:ours", "review-and-plan RexOurs1")])
@@ -172,8 +179,36 @@ class FindReviewerTests(unittest.TestCase):
                          ("reusable", "block:ours", "idle"))
         self.assertEqual(out["last_review"], {"head": "abc"})
 
+    def test_rex_rejects_copied_or_mismatched_identity(self):
+        # R3: the label alone proves nothing; reviewer.json must name this exact pane,
+        # backend and session.
+        for run_id, overrides in (("RexCopy1", {"pane_id": "block:original"}),
+                                  ("RexBack1", {"backend": "herdr"}),
+                                  ("RexSess1", {"workspace_id": "session:other"})):
+            with self.subTest(run_id=run_id):
+                self.rex_reviewer(run_id, "block:ours", **overrides)
+                out = self.find_rex([("block:ours", f"review-and-plan {run_id}")])
+                self.assertEqual((out["status"], out["pane_id"]), ("none", None))
+                self.env.update(HERDR_ENV="1", HERDR_PANE_ID="w1:p1")  # reset for find_rex
+
+    def test_rex_rejects_pi_titled_for_another_folder(self):
+        # A repurposed block: pi now runs elsewhere, under the old label.
+        self.rex_reviewer("RexMoved1", "block:ours")
+        self.env["PI_TITLE"] = "\u03c0 - some-other-repo"
+        out = self.find_rex([("block:ours", "review-and-plan RexMoved1")])
+        self.assertEqual((out["status"], out["pane_id"]), ("none", None))
+
     def test_rex_skips_reviewer_whose_run_dir_is_gone(self):
         out = self.find_rex([("block:gone", "review-and-plan RexGone1")])
+        self.assertEqual((out["status"], out["pane_id"]), ("none", None))
+
+    def test_herdr_pane_without_cwd_is_not_eligible(self):
+        # reviewer.json is a Rex-only fallback; herdr must report the pane's cwd.
+        d = self.run_dir("NoCwd1")
+        (d / "reviewer.json").write_text(json.dumps({"cwd": str(self.repo)}))
+        pane = self.pane("w1:p4", "review-and-plan NoCwd1")
+        pane["cwd"] = None
+        out = self.find(pane)
         self.assertEqual((out["status"], out["pane_id"]), ("none", None))
 
     def test_refuses_outside_herdr(self):

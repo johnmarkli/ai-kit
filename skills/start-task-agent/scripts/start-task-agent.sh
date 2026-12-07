@@ -146,6 +146,9 @@ else
 session named \"$LABEL\" first; if there is none, start the agent with: $REX_RECOVER"
   pane_id="$(jq -r '.pane_id' <<<"$session_json")"
   ws_id="$(jq -r '.workspace_id' <<<"$session_json")"
+  # close-workspace ends this session only together with this worktree.
+  bash "$MUX" register-session "$ws_id" "$wt_path" ||
+    echo "start-task-agent: couldn't record $ws_id -> $wt_path; close-workspace will refuse it" >&2
 fi
 
 jq -n --arg backend "$BACKEND" --arg ws "$ws_id" --arg label "$LABEL" --arg pane "$pane_id" --arg path "$wt_path" --arg branch "$BRANCH" \

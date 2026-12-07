@@ -6,8 +6,9 @@
 # Usage:
 #   close-workspace.sh [--workspace <id>] [--worktree <path>] [--gh-repo <owner/name>] [--execute]
 #
-# herdr knows each workspace's worktree. Rex doesn't, so there the worktree is
-# --worktree, or the git checkout containing the current directory.
+# herdr knows each workspace's worktree. Rex doesn't, so start-task-agent records it
+# per session; under Rex this refuses sessions without that record, and a --worktree
+# that disagrees with it.
 # Without --execute it only checks and prints the plan (always safe).
 # Prints JSON: workspace, worktree, branch, pr, blockers[], actions[], status.
 # Exit codes: 0 ok (checked or closed), 3 blocked (nothing changed), 1 error.
@@ -62,8 +63,17 @@ else
   ws_json="$(rex session inspect "$WS" --json)" || die "rex session inspect $WS failed"
   WS="$(jq -r '.session_id' <<<"$ws_json")"
   LABEL="$(jq -r '.label // ""' <<<"$ws_json")"
-  WT="$(git -C "${WT_ARG:-$PWD}" rev-parse --show-toplevel 2>/dev/null)" \
-    || die "not a git checkout: ${WT_ARG:-$PWD} (pass --worktree)"
+  # The session -> worktree pair must come from start-task-agent's record, never from
+  # whatever directory the caller happens to be in.
+  WT="$(bash "$MUX" session-worktree "$WS" 2>/dev/null)" \
+    || die "Rex session $WS has no recorded worktree (not created by start-task-agent); close it by hand"
+  if [ -n "$WT_ARG" ]; then
+    [ "$(cd "$WT_ARG" 2>/dev/null && pwd -P)" = "$WT" ] \
+      || die "--worktree $WT_ARG doesn't match session $WS's recorded worktree $WT; nothing changed"
+  fi
+  [ -d "$WT" ] || die "recorded worktree missing: $WT"
+  [ "$(git -C "$WT" rev-parse --show-toplevel 2>/dev/null)" = "$WT" ] \
+    || die "recorded worktree isn't a git checkout root: $WT"
   common="$(git -C "$WT" rev-parse --path-format=absolute --git-common-dir)"
   gitdir="$(git -C "$WT" rev-parse --path-format=absolute --git-dir)"
   LINKED=false; [ "$common" = "$gitdir" ] || LINKED=true
@@ -184,9 +194,17 @@ fi
 
 # --- other agents in the workspace ---
 panes="$(bash "$MUX" panes "$WS")" || die "listing panes failed"
-busy="$(jq -r --arg self "$SELF" '.[]
-  | select(.pane_id != $self and (.agent_status == "working" or .agent_status == "blocked"))
-  | "\(.pane_id) (\(.agent // "agent"): \(.agent_status))"' <<<"$panes")"
+if [ "$BACKEND" = rex ]; then
+  # Rex can't see what a non-pi pane runs (dev server, other agent, plain shell) or tell
+  # an unreadable screen from a safe one, so only pi with an empty editor is safe.
+  busy="$(jq -r --arg self "$SELF" '.[]
+    | select(.pane_id != $self and .state != "idle")
+    | "\(.pane_id) (\(.state // "unknown"): only an idle pi is safe to end; close it by hand)"' <<<"$panes")"
+else
+  busy="$(jq -r --arg self "$SELF" '.[]
+    | select(.pane_id != $self and (.agent_status == "working" or .agent_status == "blocked"))
+    | "\(.pane_id) (\(.agent // "agent"): \(.agent_status))"' <<<"$panes")"
+fi
 while IFS= read -r p; do [ -z "$p" ] || block "agent busy in pane $p"; done <<<"$busy"
 
 # --- planned actions ---
@@ -245,6 +263,7 @@ if [ "$DELETE_BRANCH" = 1 ]; then
   fi
 fi
 git -C "$REPO_ROOT" fetch --all --prune --quiet || echo "close-workspace: fetch --prune failed (ignored)" >&2
+[ "$BACKEND" != rex ] || bash "$MUX" unregister-session "$WS"
 # Report before closing: if this is our own workspace, closing ends this process.
 report closed
 bash "$MUX" close-workspace "$WS"

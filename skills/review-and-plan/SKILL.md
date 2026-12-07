@@ -195,12 +195,6 @@ unsent in the editor: read the pane and surface it; don't resubmit blindly:
 # New reviewer: PANE_ID/RUN_DIR/PROMPT_FILE from the launcher's JSON.
 # Reused reviewer: PANE_ID/RUN_DIR from find-reviewer.sh; PROMPT_FILE=<handoff-dir>/prompt.md.
 bash "$MUX" prompt "$PANE_ID" "$PROMPT_FILE" --wait 120000
-# Record the request so the next run can re-review from this head.
-mkdir -p -m 700 "$RUN_DIR"   # may have been wiped at boot
-jq -nc --arg pr "<pr-url>" --arg base "<base-sha>" --arg head "<head-sha>" \
-  --arg report "<handoff-dir>/review.md" \
-  '{at: (now | todate), pr: $pr, base: $base, head: $head, report: $report}' \
-  >> "$RUN_DIR/reviews.jsonl"
 ```
 
 Status detection can lag (herdr: `agent_prompt_stalled`, or `wait` returning while
@@ -226,6 +220,16 @@ file and its marker as the primary completion signal.
 - If the report file is missing and scrollback is unreadable, ask this reviewer to
   write the full report to that path and reply with it. Wait and read that file.
   Don't fabricate missing findings.
+- Only once the report has **both** passes and its completion marker, record it so
+  the next run can re-review from this head. Never record a request that didn't
+  finish: find-reviewer uses the last row as the re-review baseline.
+  ```bash
+  mkdir -p -m 700 "$RUN_DIR"   # may have been wiped at boot
+  jq -nc --arg pr "<pr-url>" --arg base "<base-sha>" --arg head "<head-sha>" \
+    --arg report "<handoff-dir>/review.md" \
+    '{at: (now | todate), pr: $pr, base: $base, head: $head, report: $report}' \
+    >> "$RUN_DIR/reviews.jsonl"
+  ```
 - Leave the reviewer pane and temporary artifacts open for inspection. Explain
   their paths; don't delete an active review's session snapshot or context.
 

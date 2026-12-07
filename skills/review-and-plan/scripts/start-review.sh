@@ -57,14 +57,14 @@ CMD=(run-agent --profile indigo --agent pi --no-update -- "" --
   --fork "$RUN_DIR/parent.jsonl"
   --model openai/gpt-6.2-sol
   --append-system-prompt "$RUN_DIR/context.md")
-# Opens left of this pane without stealing focus; prints the pane id even if the
-# launch itself then fails, so the trap can report it.
-PANE="$(bash "$MUX" split-left --cwd "$PWD" -- "${CMD[@]}")"
 # The pane label is the reviewer's identity for reuse (find-reviewer.sh): it survives
 # restarts inside the pane and disappears with it. It links back to this run dir,
-# whose reviewer.json also records the cwd (Rex doesn't report a pane's cwd).
+# whose reviewer.json records pane, backend, workspace and cwd (Rex doesn't report a
+# pane's cwd). It's applied before anything runs in the pane.
 LABEL="review-and-plan ${RUN_DIR##*/run.}"
-bash "$MUX" label "$PANE" "$LABEL"
+# Opens left of this pane without stealing focus; prints the pane id even if the
+# launch itself then fails, so the trap can report it.
+PANE="$(bash "$MUX" split-left --cwd "$PWD" --label "$LABEL" -- "${CMD[@]}")"
 WS="$(bash "$MUX" workspace 2>/dev/null || true)"
 jq -n --arg pane "$PANE" --arg parent "$PARENT" --arg ws "$WS" --arg backend "$BACKEND" \
   --arg cwd "$PWD" --arg label "$LABEL" \

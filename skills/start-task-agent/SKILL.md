@@ -100,7 +100,9 @@ sleep 10; bash "$MUX" read <pane_id> --lines 40
 - **Agent working** (status line visible, tool calls running): done.
 - **Error / shell prompt back:** read the output, fix it, and relaunch with `bash "$MUX" run <pane_id> '<cmd>'`.
 - **Rex launch failed:** the script keeps the worktree and prints a recovery command.
-  Check `rex ls` for the session first; don't recreate the worktree or delete it.
+  Check `rex ls` for the session first; don't recreate the worktree or delete it. A
+  session started by hand isn't recorded for `close-workspace`; record it with
+  `bash "$MUX" register-session <session> <worktree>` once the user confirms the pair.
 
 ## 5. Report
 Briefly give the user:

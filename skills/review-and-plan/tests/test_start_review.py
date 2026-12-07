@@ -52,6 +52,8 @@ elif args[:2] == ['pane', 'split']:
     print(json.dumps({'result': {'pane': {'pane_id': 'w1:p2'}}}))
 elif args[:2] == ['pane', 'run'] and os.environ.get('FAIL_START'):
     sys.exit(1)
+elif args[:2] == ['pane', 'rename'] and os.environ.get('FAIL_RENAME'):
+    sys.exit(1)
 elif args[:2] == ['pane', 'swap'] and os.environ.get('FAIL_SWAP'):
     sys.exit(1)
 elif name == 'rex' and args[:2] == ['session', 'inspect']:
@@ -133,6 +135,9 @@ else:
         run_id = Path(data["run_dir"]).name.removeprefix("run.")
         rename = next(c for c in calls if c[:3] == ["herdr", "pane", "rename"])
         self.assertEqual(rename[3:], ["w1:p2", f"review-and-plan {run_id}"])
+        # R4: labelled before the swap and before anything runs in the pane, as in #8.
+        order = [c[2] for c in calls if c[:2] == ["herdr", "pane"]]
+        self.assertEqual(order, ["split", "rename", "swap", "run"])
         self.assertEqual(data["label"], f"review-and-plan {run_id}")
         reviewer = json.loads((Path(data["run_dir"]) / "reviewer.json").read_text())
         self.assertEqual((reviewer["pane_id"], reviewer["cwd"]), ("w1:p2", str(self.root)))
@@ -183,9 +188,10 @@ else:
         # The reviewer is labelled for reuse, and reviewer.json records its cwd (Rex
         # reports none) for find-reviewer.sh.
         run_id = Path(data["run_dir"]).name.removeprefix("run.")
-        rename = next(c for c in calls if c[:3] == ["rex", "block", "rename"])
-        self.assertEqual(rename[-1], f"review-and-plan {run_id}")
-        self.assertEqual(rename[rename.index("-s") + 1], "block:new")
+        # The label is applied by the split itself, before the reviewer starts.
+        self.assertEqual(split[split.index("--label") + 1], f"review-and-plan {run_id}")
+        self.assertLess(split.index("--label"), split.index("--"))
+        self.assertFalse(any(c[:3] == ["rex", "block", "rename"] for c in calls))
         reviewer = json.loads((Path(data["run_dir"]) / "reviewer.json").read_text())
         self.assertEqual((reviewer["pane_id"], reviewer["backend"], reviewer["workspace_id"]),
                          ("block:new", "rex", "session:s1"))
@@ -200,6 +206,16 @@ else:
         calls = self.calls()
         self.assertFalse(any(c[:3] == ["herdr", "pane", "run"] for c in calls))
         self.assertFalse(any("close" in c for c in calls))
+        for line in result.stderr.splitlines():
+            if line.startswith("run_dir="):
+                shutil.rmtree(line.removeprefix("run_dir="))
+
+    def test_rename_failure_launches_nothing(self):
+        self.env["FAIL_RENAME"] = "1"
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("reviewer pane=w1:p2", result.stderr)
+        self.assertFalse(any(c[:3] == ["herdr", "pane", "run"] for c in self.calls()))
         for line in result.stderr.splitlines():
             if line.startswith("run_dir="):
                 shutil.rmtree(line.removeprefix("run_dir="))

@@ -190,8 +190,8 @@ review automatically. The reviewer pane stays open for inspection.
 If this workspace already has a reviewer for the same repo (a pane labelled
 `review-and-plan <run-id>`, found by `scripts/find-reviewer.sh`), it's reused instead
 of opening a new pane: a re-review from the last reviewed head for the same PR, or a
-full review for a different one. Each request writes its report to a file and is
-logged in the run dir's `reviews.jsonl`.
+full review for a different one. Each request writes its report to a file; completed
+reviews are logged in the run dir's `reviews.jsonl`.
 
 Requires `herdr` or `rex`, `pi`, `jq`, `run-agent` (and its `yq` dependency), an available
 `openai/gpt-6.2-sol` model, and `gh` (`glab` for GitLab). Conversation snapshots and handoffs remain local under
@@ -222,7 +222,7 @@ Rex. Rex has no agent detection, so its readiness checks are best effort; see
 ```
 
 Checks the current (or named) herdr worktree workspace or Rex session for outstanding work
-(under Rex, the worktree is `--worktree <path>` or the current directory's checkout):
+(under Rex, only sessions `start-task-agent` created and recorded with their worktree):
 uncommitted/untracked changes, non-build ignored files, branch stashes, local commits
 not in the PR, an open PR with failing/pending/missing CI or unresolved threads, busy
 agents, unfinished plans, and an open Linear ticket. If anything is outstanding it

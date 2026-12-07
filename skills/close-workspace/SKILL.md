@@ -17,9 +17,12 @@ file. Your job is the judgment checks the script can't see, and the report.
 - Target: the current workspace (`bash "$MUX" workspace`) unless the user names one
   (herdr: ID or label, resolve labels with `herdr workspace list`; Rex: session ID or
   label, see `rex ls`). Several matches → ask.
-- **Rex** doesn't know a session's worktree: the script uses `--worktree <path>`, or the
-  git checkout containing the current directory. When targeting another session, always
-  pass its worktree explicitly and confirm the pair with the user.
+- **Rex** doesn't know a session's worktree, so `start-task-agent` records it per session
+  and the script only closes sessions with that record (`--worktree`, if given, must
+  match it). Other sessions are refused: tell the user to close them by hand, or record
+  one with `bash "$MUX" register-session <session> <worktree>` after confirming the pair.
+- **Rex** can't see what a non-pi pane is running, so any other pane that isn't pi with
+  an empty editor (plain shells included) blocks; the user closes those first.
 - Only linked-worktree workspaces. The script refuses the main checkout and
   `main`/`master`; don't work around that.
 

@@ -38,7 +38,10 @@ class StartTaskAgentRexTests(unittest.TestCase):
             '#!/usr/bin/env python3\nimport json, os, sys\n'
             'open(os.environ["REX_LOG"], "a").write(json.dumps(sys.argv[1:]) + "\\n")\n'
             'if not os.environ.get("REX_OK"):\n'
-            '    sys.stderr.write("rex: server unavailable\\n"); sys.exit(1)\n')
+            '    sys.stderr.write("rex: server unavailable\\n"); sys.exit(1)\n'
+            'if sys.argv[1:2] == ["new"]:\n'
+            '    print(json.dumps({"session_id": "session:t1",\n'
+            '                      "initial_windows": [{"block_ids": ["block:t1"]}]}))\n')
         for name in ("run-agent", "rex"):
             (bin_dir / name).chmod(0o755)
         self.prompt = root / "prompt.md"
@@ -55,6 +58,18 @@ class StartTaskAgentRexTests(unittest.TestCase):
             ["bash", str(SCRIPT), "--repo", str(self.repo), "--branch", "me/get-1-demo",
              "--prompt-file", str(self.prompt)],
             env=self.env, text=True, capture_output=True, check=False)
+
+    def test_rex_launch_records_session_worktree(self):
+        # R1: close-workspace only ends a Rex session together with its recorded worktree.
+        state = Path(self.temp.name) / "state"
+        self.env.update(REX_OK="1", XDG_STATE_HOME=str(state))
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["workspace_id"], "session:t1")
+        record = json.loads((state / "ai-kit/rex-sessions/session_t1.json").read_text())
+        self.assertEqual(record["session_id"], "session:t1")
+        self.assertEqual(record["worktree"], os.path.realpath(out["worktree"]))
 
     def test_failed_rex_launch_keeps_worktree_and_explains_recovery(self):
         result = self.run_script()

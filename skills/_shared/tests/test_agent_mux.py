@@ -38,6 +38,13 @@ if name == 'rex':
     elif args[:2] == ['do', 'com.superlogical.terminal.title']:
         print(json.dumps({'title': os.environ.get('TITLE', ''),
                           'owner': {'pid': int(os.environ['OWNER_PID']), 'name': 'node'}}))
+    elif args[:2] == ['block', 'ls']:
+        print(json.dumps({'blocks': [
+            {'block_id': 'block:b1', 'label': 'review-and-plan X1',
+             'creator_name': 'com.superlogical.terminal'},
+            {'block_id': 'block:b2', 'label': '', 'creator_name': 'com.superlogical.terminal'}]}))
+    elif args[0] == 'split':
+        print(json.dumps({'block_ids': ['block:new', 'block:self']}))
     elif args[0] == 'new':
         print(json.dumps({'session_id': 'session:s1',
                           'initial_windows': [{'block_ids': ['block:b1']}]}))
@@ -366,6 +373,44 @@ class AgentMuxTests(unittest.TestCase):
         result = self.mux("wait", "w1:p2", "--timeout", "5000")
         self.assertEqual(result.returncode, 3)
         self.assertEqual(result.stdout.strip(), "idle")
+
+    # --- session records, panes, labels -----------------------------------------
+
+    def test_rex_session_record_roundtrip(self):
+        self.env["XDG_STATE_HOME"] = str(self.root / "state")
+        wt = self.root / "wt"
+        wt.mkdir()
+        self.assertEqual(self.mux("session-worktree", "session:s1").returncode, 1)
+        self.assertEqual(self.mux("register-session", "session:s1", str(wt)).returncode, 0)
+        got = self.mux("session-worktree", "session:s1")
+        self.assertEqual(got.stdout.strip(), os.path.realpath(wt))
+        self.assertEqual(self.mux("session-worktree", "session:s2").returncode, 1)
+        self.mux("unregister-session", "session:s1")
+        self.assertEqual(self.mux("session-worktree", "session:s1").returncode, 1)
+
+    def test_session_record_is_rex_only(self):
+        self.env.pop("REX_BLOCK")
+        self.env.update(HERDR_ENV="1", HERDR_PANE_ID="w1:p1")
+        result = self.mux("register-session", "w1", str(self.root))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Rex only", result.stderr)
+
+    def test_rex_panes_report_state_and_title(self):
+        self.screen.write_text(f"{BORDER}\nunsent\n{BORDER}\n{FOOTER}")
+        result = self.mux("panes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        panes = json.loads(result.stdout)
+        self.assertEqual(panes[0], {"pane_id": "block:b1", "label": "review-and-plan X1",
+                                    "cwd": None, "agent": "pi", "agent_status": "idle",
+                                    "state": "draft", "title": "π - repo"})
+        self.assertIsNone(panes[1]["label"])
+
+    def test_split_left_label_is_set_with_the_split(self):
+        result = self.mux("split-left", "--label", "review-and-plan X1", "--", "true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        split = next(c for c in self.calls() if c[:2] == ["rex", "split"])
+        self.assertEqual(split[split.index("--label") + 1], "review-and-plan X1")
+        self.assertLess(split.index("--label"), split.index("--"))
 
     def test_refuses_outside_herdr_and_rex(self):
         self.env.pop("REX_BLOCK")
