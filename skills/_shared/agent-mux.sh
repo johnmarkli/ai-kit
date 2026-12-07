@@ -21,6 +21,12 @@
 #   agent-mux.sh prompt PANE FILE [--wait MS]   # submit FILE's text as one prompt
 #   agent-mux.sh keys PANE KEY...               # press keys (e.g. down enter)
 #   agent-mux.sh peers                          # other agent panes in this workspace (JSON)
+#   agent-mux.sh panes [WORKSPACE]              # all panes incl. labels (JSON)
+#   agent-mux.sh label PANE TEXT                # set a pane's label
+#   agent-mux.sh workspace                      # current workspace / Rex session id
+#   agent-mux.sh close-workspace WORKSPACE      # close a workspace / end a Rex session
+#   agent-mux.sh register-session SESSION (WORKTREE | --closing) | session-record SESSION |
+#                unregister-session SESSION     # Rex only: session -> worktree+branch record
 #
 # Rex has no agent detection. A pane counts as pi only while its terminal title
 # starts with "π" and the process that set that title is still running; pi's live
@@ -80,11 +86,14 @@ rex_screen() { rexb "$1" capture --unwrap --trim 2>/dev/null; }
 # must still run and must not have become a bare interactive shell, e.g. a launch
 # wrapper that exec'd "$SHELL -il" under the same pid.
 rex_pi_running() {
-  local info title pid args
+  local info title pid stat args
   info="$(rexb "$1" do com.superlogical.terminal.title --json 2>/dev/null)" || return 1
   title="$(jq -r '.title // ""' <<<"$info")"
   pid="$(jq -r '.owner.pid // empty' <<<"$info")"
   [[ "$title" == π* && -n "$pid" ]] || return 1
+  # A zombie keeps its pid (and ps entry) until reaped: it isn't running anything.
+  stat="$(ps -o stat= -p "$pid" 2>/dev/null)" || return 1
+  [[ "${stat#"${stat%%[![:space:]]*}"}" != Z* ]] || return 1
   args="$(ps -o args= -p "$pid" 2>/dev/null)" || return 1
   ! grep -qE '^-?([^ ]*/)?(zsh|bash|fish|sh|dash|ksh|tcsh)( --?[A-Za-z][A-Za-z-]*)*[[:space:]]*$' <<<"$args"
 }
@@ -209,9 +218,13 @@ case "$sub" in
   self) self_pane ;;
 
   split-left)
-    cwd="$PWD"
+    cwd="$PWD" label=""
     while [[ $# -gt 0 && "$1" != -- ]]; do
-      case "$1" in --cwd) cwd="$2"; shift 2 ;; *) die "split-left: unknown argument: $1" ;; esac
+      case "$1" in
+        --cwd) cwd="$2"; shift 2 ;;
+        --label) label="$2"; shift 2 ;;
+        *) die "split-left: unknown argument: $1" ;;
+      esac
     done
     [[ "${1:-}" = -- ]] && shift
     [[ $# -gt 0 ]] || die "split-left: command required after --"
@@ -222,13 +235,17 @@ case "$sub" in
         pane="$(jq -er '.result.pane.pane_id' <<<"$split")"
         # Print the id first so callers can report the pane if a later step fails.
         echo "$pane"
+        # Label before anything runs in the pane, so a launched agent is always findable.
+        [[ -z "$label" ]] || herdr pane rename "$pane" "$label" >/dev/null
         # Herdr supports only right/down splits. Swap identities to put the new pane left.
         herdr pane swap --source-pane "$parent" --target-pane "$pane" >/dev/null
         printf -v line '%q ' "$@"
         herdr pane run "$pane" "$line" >/dev/null || die "pane run failed for $pane" ;;
       rex)
         rex_launch "$@"
-        out="$(rexb "$parent" split --split=left --focus=false -c "$cwd" --json "${REX_LAUNCH[@]}")"
+        # --label is applied as the block is created, before its command starts.
+        lab=(); [[ -z "$label" ]] || lab=(--label "$label")
+        out="$(rexb "$parent" split --split=left --focus=false -c "$cwd" --json ${lab[@]+"${lab[@]}"} "${REX_LAUNCH[@]}")"
         jq -er --arg p "$parent" '[.block_ids[] | select(. != $p)][0]' <<<"$out" ;;
     esac ;;
 
@@ -370,6 +387,117 @@ case "$sub" in
         done | jq -sc '.' ;;
     esac ;;
 
-  ""|-h|--help) sed -n '2,41p' "$0" ;;
+  label)
+    [[ $# -eq 2 ]] || die "label: PANE TEXT required"
+    case "$BACKEND" in
+      herdr) herdr pane rename "$1" "$2" >/dev/null ;;
+      rex) rex block rename -s "$1" "$1" "$2" >/dev/null ;;
+    esac ;;
+
+  workspace)
+    case "$BACKEND" in
+      herdr) echo "${HERDR_WORKSPACE_ID:?HERDR_WORKSPACE_ID unset}" ;;
+      rex) rex session inspect "$REX_BLOCK" --json | jq -er '.session_id' ;;
+    esac ;;
+
+  panes)
+    # All panes in a workspace (default: this one), including this pane, as JSON:
+    # [{pane_id, label, cwd, agent, agent_status}]. Rex reports no cwd (null) and no
+    # agent kind: panes running pi get agent "pi" and a status, others null. Rex panes
+    # also carry "state" (raw: idle = empty editor, draft = unsent text, unknown,
+    # gone, ...) and "title" (the terminal title), for stricter callers.
+    ws="${1:-}"
+    case "$BACKEND" in
+      herdr)
+        ws="${ws:-${HERDR_WORKSPACE_ID:?HERDR_WORKSPACE_ID unset}}"
+        herdr pane list --workspace "$ws" | jq -c '[.result.panes[]
+          | {pane_id, label: (.label // null), cwd: (.cwd // null),
+             agent: (.agent // null), agent_status: (.agent_status // null)}]' ;;
+      rex)
+        ws="${ws:-$REX_BLOCK}"
+        rex block ls --json -s "$ws" |
+          jq -r '.blocks[] | select(.creator_name == "com.superlogical.terminal")
+                 | [.block_id, (.label // "")] | @tsv' |
+          while IFS=$'\t' read -r b l; do
+            raw="$(rex_state "$b")"
+            title="$(rexb "$b" do com.superlogical.terminal.title --json 2>/dev/null |
+                     jq -r '.title // ""' 2>/dev/null || true)"
+            jq -nc --arg p "$b" --arg l "$l" --arg raw "$raw" --arg t "$title" '
+              def opt: if . == "" then null else . end;
+              ($raw | if . == "draft" then "idle" else . end) as $s
+              | {pane_id:$p, label:($l | opt), cwd:null,
+                 agent:(if $s == "unknown" or $s == "gone" then null else "pi" end),
+                 agent_status:(if $s == "unknown" or $s == "gone" then null else $s end),
+                 state:$raw, title:($t | opt)}'
+          done | jq -sc '.' ;;
+    esac ;;
+
+  register-session|session-record|unregister-session)
+    # Rex doesn't know which worktree a session was created for, so start-task-agent
+    # records {session, worktree, branch} here and close-workspace refuses sessions
+    # without a matching record. The folder must be private and ours (no symlinks).
+    [[ "$BACKEND" = rex ]] || die "$sub: Rex only"
+    sid="${1:?$sub: SESSION required}"
+    parent="${XDG_STATE_HOME:-$HOME/.local/state}/ai-kit"
+    reg_dir="$parent/rex-sessions"
+    reg="$reg_dir/${sid//[^A-Za-z0-9._-]/_}.json"
+    [[ ! -L "$parent" && ! -L "$reg_dir" ]] ||
+      die "session records folder isn't a real directory owned by you: $reg_dir"
+    if [[ "$sub" = register-session ]]; then (umask 077; mkdir -p "$reg_dir"); fi
+    if [[ -e "$reg_dir" || -L "$reg_dir" ]]; then
+      [[ ! -L "$parent" && ! -L "$reg_dir" && -d "$reg_dir" && -O "$reg_dir" ]] ||
+        die "session records folder isn't a real directory owned by you: $reg_dir"
+      [[ -n "$(find "$reg_dir" -maxdepth 0 -perm 700)" ]] ||
+        die "session records folder isn't private (0700): $reg_dir"
+    fi
+    [[ ! -L "$reg" ]] || die "session record is a symlink: $reg"
+    case "$sub" in
+      register-session)
+        # --closing marks a close in progress (worktree may be gone), see close-workspace.
+        closing=false; [[ "${2:-}" != --closing ]] || closing=true
+        if [[ $closing = true ]]; then
+          rec="$(jq -c --arg s "$sid" 'select(.session_id == $s)' "$reg" 2>/dev/null)" ||
+            die "no record to mark closing for $sid"
+          [[ -n "$rec" ]] || die "no record to mark closing for $sid"
+          new="$(jq -c '. + {closing: true}' <<<"$rec")"
+        else
+          wt="$(cd "${2:?register-session: WORKTREE required}" && pwd -P)" || die "no such worktree: $2"
+          branch="$(git -C "$wt" symbolic-ref --short -q HEAD)" || die "worktree has no branch: $wt"
+          if [[ -e "$reg" ]]; then
+            old="$(jq -r '.worktree // ""' "$reg" 2>/dev/null)"
+            [[ "$old" = "$wt" ]] || die "$sid is already recorded for another worktree: $old"
+            old_branch="$(jq -r '.branch // ""' "$reg" 2>/dev/null)"
+            [[ "$old_branch" = "$branch" ]] ||
+              die "$sid is already recorded for branch $old_branch, not $branch"
+            exit 0   # same binding: keep the record as is (including a closing mark)
+          fi
+          # Drop records of sessions that no longer exist, but only with a complete
+          # session list (an unreachable server must not look like "all gone").
+          if live="$(rex ls --json 2>/dev/null | jq -er '[.sessions[].session_id] | join("\n")')"; then
+            for f in "$reg_dir"/*.json; do
+              [[ -f "$f" && ! -L "$f" ]] || continue
+              other="$(jq -r '.session_id // ""' "$f" 2>/dev/null)"
+              [[ -z "$other" ]] || grep -qxF -- "$other" <<<"$live" || rm -f "$f"
+            done
+          fi
+          new="$(jq -nc --arg s "$sid" --arg w "$wt" --arg b "$branch" \
+                 '{session_id:$s, worktree:$w, branch:$b, created_at:(now | todate)}')"
+        fi
+        tmp="$(mktemp "$reg_dir/.record.XXXXXX")"
+        printf '%s\n' "$new" > "$tmp" && mv -f "$tmp" "$reg" ;;
+      session-record)
+        [[ -r "$reg" ]] || die "no recorded worktree for $sid"
+        jq -ec --arg s "$sid" 'select(.session_id == $s)' "$reg" || die "no recorded worktree for $sid" ;;
+      unregister-session) rm -f "$reg" ;;
+    esac ;;
+
+  close-workspace)
+    [[ $# -eq 1 ]] || die "close-workspace: WORKSPACE required"
+    case "$BACKEND" in
+      herdr) herdr workspace close "$1" >/dev/null ;;
+      rex) rex kill "$1" >/dev/null ;;
+    esac ;;
+
+  ""|-h|--help) sed -n '2,47p' "$0" ;;
   *) die "unknown command: $sub" ;;
 esac

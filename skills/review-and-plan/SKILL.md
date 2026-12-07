@@ -1,6 +1,6 @@
 ---
 name: review-and-plan
-description: Open a pi reviewer using openai/gpt-6.2-sol in a herdr or Rex pane to the left, fork the current pi conversation, run correctness and concision reviews of the current PR, wait for both passes, then verify findings and plan a response without implementing. Use when asked to launch a peer review and plan fixes, or review and simplify the current PR with another agent. Requires pi inside herdr or Rex.
+description: Reuse this workspace's existing reviewer pane, or open a pi reviewer using openai/gpt-6.2-sol in a herdr or Rex pane to the left by forking the current pi conversation; run correctness and concision reviews of the current PR, wait for both passes, then verify findings and plan a response without implementing. Use when asked to launch a peer review and plan fixes, or review and simplify the current PR with another agent. Requires pi inside herdr or Rex.
 ---
 
 # Review and Plan
@@ -20,9 +20,10 @@ calling `herdr` or `rex` directly.
 ## 1. Establish the snapshot
 
 - Require `bash "$MUX" backend` to succeed (herdr: `HERDR_ENV=1` + `HERDR_PANE_ID`;
-  Rex: `REX_BLOCK`) and a readable `PI_SESSION_FILE` from a pi `bash` tool call. If
-  unavailable (including an ephemeral session), explain and stop. Never choose the
-  newest session or use `--continue`/`--resume`.
+  Rex: `REX_BLOCK`). Launching a *new* reviewer also needs a readable
+  `PI_SESSION_FILE` from a pi `bash` tool call; if it's unavailable (including an
+  ephemeral session), explain and stop. Never choose the newest session or use
+  `--continue`/`--resume`.
 - Don't upgrade or restart herdr or the Rex server.
 - In the current repo, inspect remotes, `git status --short`, and full HEAD SHA.
   Resolve the current PR with `gh pr view --json number,url,title,baseRefName,headRefName,headRefOid`.
@@ -40,7 +41,41 @@ calling `herdr` or `rex` directly.
 - While the review runs, don't edit code or move HEAD in this shared worktree.
   Re-check for external changes before trusting the completed review.
 
-## 2. Prepare the handoff
+## 2. Reuse an existing reviewer
+
+Before launching, look for a reviewer already open in this workspace for this repo.
+Reuse it rather than opening another pane, unless the user asks for a fresh one:
+
+```bash
+bash <skill-dir>/scripts/find-reviewer.sh   # read-only; run from the repo root
+```
+
+It matches only panes labelled `review-and-plan <run-id>` by `start-review.sh`, with
+the same cwd and pi running. Unlabelled panes are never adopted heuristically. Rex
+doesn't report a pane's cwd, so there the cwd comes from the run dir's `reviewer.json`
+and a reviewer whose run dir is gone isn't reused. Under herdr the run dir may be
+gone (`/tmp` is cleared at boot while herdr restores panes); then `last_review` is
+null. Act on `status`:
+
+- **`reusable`** (idle/done): skip the snapshot fork and launch (section 4). Create
+  a handoff dir (section 3) and write only `prompt.md`; there's no `context.md`, since
+  the reviewer keeps its original context. The reviewer only knows the conversation
+  up to its fork plus its earlier reviews, so make the prompt self-contained:
+  - **Same PR and `last_review.head` known:** a re-review following
+    `../re-review/SKILL.md` from `last_review.head` to the current HEAD. Restate what
+    changed per earlier finding ID and any new intent or decisions since.
+  - **Different PR, or no `last_review`:** a full review in the section 3 format,
+    stating the new scope and that earlier reviews in its history are background only.
+  - Keep the same constraints, report format, report file, and completion marker.
+  Then continue at section 5 with `pane_id` from the JSON. Skip the readiness poll;
+  `prompt` re-checks the pane right before submitting (`bash "$MUX" status <pane_id>`
+  must show `idle`/`done`).
+- **`busy`** (working/blocked/unknown): don't submit, launch, or answer its dialogs.
+  Tell the user which pane is busy and ask whether to wait or launch a fresh reviewer.
+- **`none`**: launch a new reviewer (sections 3–4). If `stopped_panes` lists labelled
+  panes where pi has exited, mention them; don't restart or close them.
+
+## 3. Prepare the handoff
 
 Use the same checked per-user root as the launcher before writing private context:
 
@@ -80,20 +115,28 @@ no git mutations or published comments, no recursive `review-and-plan` invocatio
   simplifications preserve behavior and protect useful safeguards/coverage.
 - Produce one final report, without stopping to await approval between passes:
   - Snapshot: PR/base/head, local-change scope, drift if any.
-  - Summary and correctness findings **C1, C2, ...** with severity, file/lines,
-    evidence, impact, and suggested fix.
+  - Summary (incl. scope and what it deliberately doesn't cover) and correctness
+    findings **C1, C2, ...** with severity, file/lines, evidence, impact, and
+    suggested fix. Concrete design defects from code-review's design-and-judgment
+    step are C findings.
+  - Review points **H1, H2, ...**: genuine judgment calls for a human, with options
+    and a recommendation.
+  - Verification (checks run vs left to CI vs unverified, plus test gaps), pattern
+    changes, risk/blast radius, and overlaps with in-flight work, per code-review's
+    output format.
   - Worthwhile optional simplifications **S1, S2, ...** with location, reduction,
     why safe (traced callers/contracts), and focused validation.
-  - Test gaps, checks actually run vs suggested, and merge recommendation based
-    on correctness (not optional cleanup).
+  - Merge recommendation based on correctness (not optional cleanup).
   - **What I would preserve.**
   - Say explicitly when either pass finds nothing. No finding quotas or style nits.
   - End with the literal marker **REVIEW_AND_PLAN_COMPLETE** only after both passes.
 
 The fork contains the parent's private conversation; keep it local. The prompt must
-not ask for file output initially; use terminal output first.
+ask the reviewer to print the final report **and** write it verbatim to
+`<handoff-dir>/review.md` (absolute path) with the same completion marker: herdr
+scrollback from a narrow pane is often unreadable, and Rex can drop it entirely.
 
-## 3. Launch on the left
+## 4. Launch on the left (only when no reviewer was reused)
 
 Run the bundled helper from the target repo (substitute absolute handoff paths):
 
@@ -104,9 +147,10 @@ bash <skill-dir>/scripts/start-review.sh \
 ```
 
 It checks model availability before creating a pane, snapshots the **exact**
-`PI_SESSION_FILE`, and opens a pane to the left without changing focus (herdr:
-split right, then swap; Rex: `rex split --split=left`). It runs this wrapper command
-in that pane's shell:
+`PI_SESSION_FILE`, opens a pane to the left without changing focus (herdr: split
+right, then swap; Rex: `rex split --split=left`), labels it `review-and-plan <run-id>`
+(its identity for reuse; `reviewer.json` in the run dir records it), and runs this
+wrapper command in that pane's shell:
 
 ```bash
 run-agent --profile indigo --agent pi --no-update -- "" -- \
@@ -119,17 +163,18 @@ review startup. Requires `run-agent` on PATH and its dependencies (including `yq
 It creates no workspace, worktree, or branch. It deliberately does **not** submit
 or wait: those are visible agent steps below.
 
-Save the returned JSON: `pane_id`, `parent_pane_id`, `backend`, `profile`,
+Save the returned JSON: `pane_id`, `parent_pane_id`, `backend`, `label`, `profile`,
 `launch_status`, `run_dir`, and `prompt_file`. `launch_status: queued` only
 acknowledges the shell command, not successful startup. Use the explicit pane ID for
-all agent commands; `agent: pi` is a kind, not a unique agent name. Never heuristically select
-another reviewer. Inspect layout if placement or focus is uncertain.
+all agent commands; `agent: pi` is a kind, not a unique agent name. Select existing
+reviewers only through `find-reviewer.sh`, never heuristically. Inspect layout if
+placement or focus is uncertain.
 
 On startup failure, the helper prints the retained run directory and pane ID when
 available. Inspect `bash "$MUX" status <pane>` and `bash "$MUX" read <pane>`. Don't blindly rerun the helper,
 close the pane, answer dialogs, change models, or grant repository trust.
 
-## 4. Submit, wait, read
+## 5. Submit, wait, read
 
 First poll `bash "$MUX" status <pane_id>` (e.g. every second, up to 30 seconds)
 until it reports `idle` or `done`. Inspect terminal output to confirm the input
@@ -147,9 +192,14 @@ the pane first. If `prompt` fails after pasting, the text may sit
 unsent in the editor: read the pane and surface it; don't resubmit blindly:
 
 ```bash
-# Set PANE_ID and PROMPT_FILE from the launcher's returned JSON.
+# New reviewer: PANE_ID/RUN_DIR/PROMPT_FILE from the launcher's JSON.
+# Reused reviewer: PANE_ID/RUN_DIR from find-reviewer.sh; PROMPT_FILE=<handoff-dir>/prompt.md.
 bash "$MUX" prompt "$PANE_ID" "$PROMPT_FILE" --wait 120000
 ```
+
+Status detection can lag (herdr: `agent_prompt_stalled`, or `wait` returning while
+the pane still shows a spinner; Rex: inferred from the screen). Poll for the report
+file and its marker as the primary completion signal.
 
 - A timeout/stalled response isn't proof of failed delivery. Inspect state/output
   before deciding anything; never blindly submit again.
@@ -159,22 +209,31 @@ bash "$MUX" prompt "$PANE_ID" "$PROMPT_FILE" --wait 120000
 - If blocked by approval, a question, or an error, read the UI and surface the
   blocker. Don't answer prompts automatically. An `idle`/`done` state alone isn't
   proof the review succeeded; `unknown` isn't completion either. Under Rex, status is
-inferred from the terminal title and pi's bottom-of-screen UI (no native agent
-detection), so trust the report marker over the status.
-- Read `bash "$MUX" read <pane_id> --lines 1500`.
+  inferred from the terminal title and pi's bottom-of-screen UI (no native agent
+  detection), so trust the report marker over the status.
+- Read `<handoff-dir>/review.md`; fall back to `bash "$MUX" read <pane_id> --lines 1500`.
   Require the final report for **both** passes and its completion marker, not an
   echoed prompt containing the marker. If idle but incomplete, inspect the reason;
   ask for the missing pass only when safe, not by repeating the original task.
 - Under Rex, `read` returns only what Rex still holds, and pi's redraws (e.g. after
-  compaction) can drop earlier scrollback. If the report doesn't start with its
-  Snapshot section, use the file fallback below; this is expected, not a failure.
-- If the completed report cannot be recovered from scrollback, ask this reviewer
-  to write the full combined report to `<run_dir>/review.md` and reply with the
-  path. Wait and read that file. Don't fabricate missing findings.
+  compaction) can drop earlier scrollback, so rely on the report file there.
+- If the report file is missing and scrollback is unreadable, ask this reviewer to
+  write the full report to that path and reply with it. Wait and read that file.
+  Don't fabricate missing findings.
+- Only once the report has **both** passes and its completion marker, record it so
+  the next run can re-review from this head. Never record a request that didn't
+  finish: find-reviewer uses the last row as the re-review baseline.
+  ```bash
+  mkdir -p -m 700 "$RUN_DIR"   # may have been wiped at boot
+  jq -nc --arg pr "<pr-url>" --arg base "<base-sha>" --arg head "<head-sha>" \
+    --arg report "<handoff-dir>/review.md" \
+    '{at: (now | todate), pr: $pr, base: $base, head: $head, report: $report}' \
+    >> "$RUN_DIR/reviews.jsonl"
+  ```
 - Leave the reviewer pane and temporary artifacts open for inspection. Explain
   their paths; don't delete an active review's session snapshot or context.
 
-## 5. Verify and plan here
+## 6. Verify and plan here
 
 Follow `../plan-review-response/SKILL.md` from **Check the review is current**
 through its approval gate. It is canonical for finding verification, classification,
@@ -184,9 +243,13 @@ response format, tests, and delivery planning. Apply only these workflow overrid
 - Also recheck recorded content hashes. If the snapshot changed, identify stale
   findings and request a targeted re-review in the same pane before planning from
   obsolete code; don't launch a duplicate pane.
-- Preserve **C/S IDs** throughout verification and response mapping. For S findings,
+- Preserve **C/S/H IDs** throughout verification and response mapping. H points go
+  under **Decisions needed** with the reviewer's and your recommendation. For S findings,
   trace contracts/callers to confirm behavior is preserved; uncertain reductions
   need investigation, not a deletion recommendation.
+- Check CI (`gh pr checks`, read-only) and fold failures into **Required fixes**
+  as **CI1, CI2, ...** with the failing log excerpt and cause; wait for approval
+  like any other fix.
 - Split the plan into **Required fixes** and **Recommended simplifications**.
   Reconcile overlaps without simplifying away correctness fixes or safeguards.
 - If both passes are clean, say so rather than manufacture edits. The reviewer

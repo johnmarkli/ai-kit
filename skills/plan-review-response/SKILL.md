@@ -62,8 +62,9 @@ For each finding:
 - Note the blast radius: does the fix change behaviour, generated files, fixtures, or
   eval results already quoted in the PR? If so, say what must be re-run.
 
-Questions to the author, and non-code asks (e.g. "get product sign-off"), are findings
-too. Put them under **Decisions needed**.
+Questions to the author, non-code asks (e.g. "get product sign-off"), and the
+reviewer's review points (H1, H2, ...: judgment calls for a human) are findings too.
+Put them under **Decisions needed**, keeping their IDs.
 
 ## 4. Present the plan
 Keep it short. Use this shape:

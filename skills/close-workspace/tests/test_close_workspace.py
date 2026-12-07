@@ -1,0 +1,557 @@
+"""close-workspace contract tests: real temp git repos, fake herdr/gh; no live panes."""
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/close-workspace.sh"
+
+FAKE = """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+name = Path(sys.argv[0]).name
+with open(os.environ['CALL_LOG'], 'a') as f:
+    f.write(json.dumps([name, *args]) + '\\n')
+cfg = json.loads(Path(os.environ['FAKE_CFG']).read_text())
+if name == 'herdr':
+    if args[:2] == ['workspace', 'get']:
+        print(json.dumps(cfg['workspace']))
+    elif args[:2] == ['pane', 'list']:
+        if cfg.get('commit_during_check'):  # simulate a shell committing mid-check
+            import subprocess
+            wt = cfg['workspace']['result']['workspace']['worktree']['checkout_path']
+            Path(wt, 'late.txt').write_text('late')
+            subprocess.run(['git', '-C', wt, 'add', '.'], check=True)
+            subprocess.run(['git', '-C', wt, 'commit', '-qm', 'late'], check=True)
+        if cfg.get('ignored_during_check'):  # an ignored scratch file appears mid-check
+            wt = cfg['workspace']['result']['workspace']['worktree']['checkout_path']
+            Path(wt, '.venv', '..', 'notes.md').write_text('late note')
+        print(json.dumps({'result': {'panes': cfg['panes']}}))
+    else:
+        print('{}')
+elif name == 'gh':
+    if args[:2] == ['pr', 'list']:
+        print(json.dumps(cfg['prs']))
+    elif args[:2] == ['pr', 'checks']:
+        checks = cfg['checks']
+        print(json.dumps(checks))
+        sys.exit(8 if any(c['bucket'] != 'pass' for c in checks) else 0)
+    elif args[:2] == ['api', 'graphql']:
+        print(cfg['threads'])
+"""
+
+# Rex: sessions don't know their worktree; blocks show pi screens from the config.
+FAKE += r"""elif name == 'rex':
+    argv, a, i = args, [], 0
+    while i < len(argv):                      # drop -s/-b targeting flags
+        if argv[i] in ('-s', '-b'):
+            i += 2
+            continue
+        a.append(argv[i]); i += 1
+    border = '\u2500' * 20
+    idle = f'{border}\n\n{border}\n~/wt\nstats\n'
+    working = f'\u283c Working... (esc to interrupt)\n{idle}'
+    if a[:2] == ['session', 'inspect']:
+        target = a[2] if len(a) > 2 else ''
+        sid = cfg.get('rex_my_session', 'session:mine') if target.startswith('block:') else target
+        print(json.dumps({'session_id': sid, 'label': 'TST-1 thing'}))
+    elif a[:2] == ['block', 'ls']:
+        print(json.dumps({'blocks': [{'block_id': b, 'label': 'shell',
+                                      'creator_name': 'com.superlogical.terminal'}
+                                     for b in cfg['rex_blocks']]}))
+    elif a[:1] == ['capture']:
+        state = cfg['rex_blocks'][argv[argv.index('-b') + 1]]
+        draft = f'{border}\nhalf-typed note\n{border}\n~/wt\nstats\n'
+        shell = 'make dev\nserving on :3000\n'
+        print({'working': working, 'draft': draft, 'shell': shell}.get(state, idle), end='')
+    elif a[:2] == ['do', 'com.superlogical.terminal.title']:
+        print(json.dumps({'title': '\u03c0 - wt', 'owner': {'pid': int(os.environ['OWNER_PID'])}}))
+    elif a[:1] == ['kill']:
+        if cfg.get('rex_kill_fails'):
+            sys.exit(1)
+    else:
+        sys.exit(2)
+"""
+
+
+def git(cwd, *args):
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+class CloseWorkspaceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="close-workspace-tests-")
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.bin = root / "bin"
+        self.bin.mkdir()
+        for name in ("herdr", "gh", "rex"):
+            path = self.bin / name
+            path.write_text(FAKE)
+            path.chmod(0o755)
+        self.log = root / "calls.jsonl"
+        self.cfg_path = root / "cfg.json"
+
+        # origin (bare) <- repo (main checkout) + linked worktree on a feature branch
+        self.origin = root / "origin.git"
+        git(root, "init", "-q", "--bare", "-b", "main", str(self.origin))
+        self.repo = root / "repo"
+        git(root, "clone", "-q", str(self.origin), str(self.repo))
+        for k, v in (("user.email", "t@example.com"), ("user.name", "t")):
+            git(self.repo, "config", k, v)
+        (self.repo / ".gitignore").write_text(".venv/\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "init")
+        git(self.repo, "push", "-q", "origin", "main")
+        self.branch = f"tester/cw-{os.getpid()}-{id(self)}"
+        self.wt = root / "wt"
+        git(self.repo, "worktree", "add", "-q", "-b", self.branch, str(self.wt))
+        (self.wt / "f.txt").write_text("change\n")
+        git(self.wt, "add", ".")
+        git(self.wt, "commit", "-qm", "feat")
+        git(self.wt, "push", "-q", "origin", self.branch)
+        (self.wt / ".venv").mkdir()  # ignored files must not block removal
+        (self.wt / ".venv" / "x").write_text("x")
+        self.head = git(self.wt, "rev-parse", "HEAD")
+
+        self.tmpdir = Path("/tmp") / self.branch.replace("/", "-")
+        self.tmpdir.mkdir(exist_ok=True)
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.tmpdir)]))
+        (self.tmpdir / "prompt.md").write_text("task\n")
+
+        self.cfg = {
+            "workspace": {
+                "result": {
+                    "workspace": {
+                        "workspace_id": "w9",
+                        "label": "TST-1 thing",
+                        "worktree": {
+                            "checkout_path": str(self.wt),
+                            "is_linked_worktree": True,
+                            "repo_root": str(self.repo),
+                        },
+                    }
+                }
+            },
+            "panes": [
+                {"pane_id": "w9:p1", "agent": "pi", "agent_status": "working"},
+                {"pane_id": "w9:p2", "agent": "pi", "agent_status": "idle"},
+            ],
+            "prs": [self.pr("MERGED")],
+            "checks": [{"bucket": "pass"}],
+            "threads": "0 false",
+        }
+        self.env = dict(
+            os.environ,
+            PATH=f"{self.bin}:{os.environ['PATH']}",
+            HERDR_ENV="1",
+            HERDR_WORKSPACE_ID="w9",
+            HERDR_PANE_ID="w9:p1",
+            CALL_LOG=str(self.log),
+            FAKE_CFG=str(self.cfg_path),
+        )
+        # Herdr cases must not pick up a surrounding Rex session.
+        self.env.pop("REX_BLOCK", None)
+
+    def pr(self, state, head=None):
+        return {
+            "number": 42,
+            "state": state,
+            "url": "https://github.com/acme/widgets/pull/42",
+            "headRefOid": head or self.head,
+            "mergedAt": None,
+        }
+
+    def run_script(self, *extra):
+        self.cfg_path.write_text(json.dumps(self.cfg))
+        r = subprocess.run(
+            ["bash", str(SCRIPT), *extra],
+            env=self.env, cwd=self.wt, text=True, capture_output=True, check=False,
+        )
+        data = json.loads(r.stdout) if r.stdout.strip() else None
+        return r, data
+
+    def calls(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def assert_untouched(self):
+        self.assertTrue(self.wt.exists())
+        self.assertIn(self.branch, git(self.repo, "branch", "--list", self.branch))
+        self.assertTrue(self.tmpdir.exists())
+        self.assertFalse(any(c[1:3] == ["workspace", "close"] for c in self.calls()))
+
+    def assert_blocked(self, needle):
+        r, data = self.run_script("--execute")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual(data["status"], "blocked")
+        self.assertTrue(any(needle in b for b in data["blockers"]), data["blockers"])
+        self.assert_untouched()
+        return data
+
+    def test_check_only_by_default(self):
+        r, data = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(data["status"], "ready")
+        self.assertEqual(data["blockers"], [])
+        self.assertEqual(data["actions"][-1], "herdr workspace close w9")
+        self.assertFalse(any("rm " in a for a in data["actions"]))
+        self.assert_untouched()
+
+    def test_execute_cleans_up_and_closes_workspace_last(self):
+        r, data = self.run_script("--execute")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(data["status"], "closed")
+        self.assertFalse(self.wt.exists())
+        self.assertEqual(git(self.repo, "branch", "--list", self.branch), "")
+        # Temp dirs may be shared across workspaces: listed, never deleted.
+        self.assertTrue((self.tmpdir / "prompt.md").exists())
+        self.assertTrue(any(str(self.tmpdir) in n and "not deleted" in n for n in data["notes"]))
+        self.assertEqual(self.calls()[-1], ["herdr", "workspace", "close", "w9"])
+
+    def test_dirty_worktree_blocks(self):
+        (self.wt / "new.txt").write_text("wip\n")
+        self.assert_blocked("uncommitted")
+
+    def test_branch_stash_blocks(self):
+        (self.wt / "f.txt").write_text("stashed\n")
+        git(self.wt, "stash", "push", "-qm", "later")
+        self.assert_blocked("stash")
+
+    def test_commit_after_pr_head_blocks(self):
+        (self.wt / "g.txt").write_text("more\n")
+        git(self.wt, "add", ".")
+        git(self.wt, "commit", "-qm", "after merge")
+        self.assert_blocked("not in PR #42")
+
+    def test_open_pr_with_failing_ci_and_threads_blocks(self):
+        self.cfg["prs"] = [self.pr("OPEN")]
+        self.cfg["checks"] = [{"bucket": "fail"}, {"bucket": "pending"}]
+        self.cfg["threads"] = "2 false"
+        data = self.assert_blocked("failing CI")
+        joined = " ".join(data["blockers"])
+        self.assertIn("still running", joined)
+        self.assertIn("2 unresolved review thread", joined)
+
+    def test_open_pr_green_and_resolved_keeps_branch(self):
+        self.cfg["prs"] = [self.pr("MERGED", head="0" * 40), self.pr("OPEN")]
+        r, data = self.run_script("--execute")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(data["pr"]["state"], "OPEN")
+        self.assertFalse(self.wt.exists())
+        self.assertEqual(git(self.repo, "rev-parse", self.branch), self.head)
+        self.assertTrue(any("PR still open" in n for n in data["notes"]))
+
+    def test_open_pr_without_checks_blocks(self):
+        self.cfg["prs"] = [self.pr("OPEN")]
+        self.cfg["checks"] = []
+        self.assert_blocked("no CI checks")
+
+    def test_more_than_one_page_of_threads_blocks(self):
+        self.cfg["prs"] = [self.pr("OPEN")]
+        self.cfg["threads"] = "0 true"
+        self.assert_blocked("over 100 review threads")
+
+    def test_unreadable_threads_block(self):
+        self.cfg["prs"] = [self.pr("OPEN")]
+        self.cfg["threads"] = "error"
+        self.assert_blocked("couldn't read review threads")
+
+    def test_non_disposable_ignored_file_blocks(self):
+        (self.wt / ".gitignore").write_text(".venv/\nnotes.md\n")
+        git(self.wt, "add", ".")
+        git(self.wt, "commit", "-qm", "ignore notes")
+        self.head = git(self.wt, "rev-parse", "HEAD")
+        self.cfg["prs"] = [self.pr("MERGED")]
+        (self.wt / "notes.md").write_text("scratch\n")
+        self.assert_blocked("notes.md")
+
+    def test_ignored_dir_with_only_build_output_is_ready(self):
+        cache = self.wt / "pkg" / "leftover" / "__pycache__"
+        cache.mkdir(parents=True)
+        (cache / "m.cpython-312.pyc").write_text("x")
+        (self.wt / ".gitignore").write_text(".venv/\n__pycache__/\n")
+        git(self.wt, "add", ".gitignore")
+        git(self.wt, "commit", "-qm", "ignore pycache")
+        self.head = git(self.wt, "rev-parse", "HEAD")
+        self.cfg["prs"] = [self.pr("MERGED")]
+        r, data = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(data["blockers"], [])
+
+    def test_commit_after_check_aborts_before_removal(self):
+        self.cfg["commit_during_check"] = True
+        r, _ = self.run_script("--execute")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("HEAD moved", r.stderr)
+        self.assert_untouched()
+
+    def test_ignored_files_in_generic_build_dir_block(self):
+        (self.wt / ".gitignore").write_text(".venv/\nbuild/\n")
+        git(self.wt, "add", ".")
+        git(self.wt, "commit", "-qm", "ignore build")
+        self.head = git(self.wt, "rev-parse", "HEAD")
+        self.cfg["prs"] = [self.pr("MERGED")]
+        (self.wt / "docs" / "build").mkdir(parents=True)
+        (self.wt / "docs" / "build" / "scratch.md").write_text("s")
+        self.assert_blocked("docs/build/scratch.md")
+
+    def test_env_file_inside_collapsed_tool_dir_blocks(self):
+        # Only a nested .env: .venv/ is collapsed by git, so this needs its own scan.
+        (self.wt / ".venv" / ".env.local").write_text("S=1")
+        self.assert_blocked(".venv/.env.local")
+
+    def test_root_env_file_blocks(self):
+        (self.wt / ".gitignore").write_text(".venv/\n.env\n")
+        git(self.wt, "add", ".gitignore")
+        git(self.wt, "commit", "-qm", "ignore env")
+        self.head = git(self.wt, "rev-parse", "HEAD")
+        self.cfg["prs"] = [self.pr("MERGED")]
+        (self.wt / ".env").write_text("S=1")
+        self.assert_blocked(".env")
+
+    def test_worktree_listing_failure_keeps_branch(self):
+        real_git = shutil.which("git")
+        wrapper = self.bin / "git"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            'case " $* " in *" worktree list "*) exit 1 ;; esac\n'
+            f'exec {real_git} "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        r, data = self.run_script("--execute")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.wt.exists())
+        self.assertEqual(git(self.repo, "rev-parse", self.branch), self.head)
+        self.assertTrue(any("couldn't list worktrees" in n for n in data["notes"]))
+
+    def test_exact_build_output_path_is_ready(self):
+        (self.wt / ".gitignore").write_text(".venv/\ndist/\n")
+        git(self.wt, "add", ".")
+        git(self.wt, "commit", "-qm", "ignore dist")
+        self.head = git(self.wt, "rev-parse", "HEAD")
+        self.cfg["prs"] = [self.pr("MERGED")]
+        out = self.wt / "lambdas" / "email" / "dist"
+        out.mkdir(parents=True)
+        (out / "index.js").write_text("x")
+        r, data = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(data["blockers"], [])
+
+    def test_ignored_file_written_mid_check_aborts(self):
+        (self.wt / ".gitignore").write_text(".venv/\nnotes.md\n")
+        git(self.wt, "add", ".")
+        git(self.wt, "commit", "-qm", "ignore notes")
+        self.head = git(self.wt, "rev-parse", "HEAD")
+        self.cfg["prs"] = [self.pr("MERGED")]
+        self.cfg["ignored_during_check"] = True
+        r, _ = self.run_script("--execute")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("ignored files changed", r.stderr)
+        self.assert_untouched()
+        self.assertTrue((self.wt / "notes.md").exists())
+
+    def test_branch_checked_out_elsewhere_is_kept(self):
+        other = Path(self.temp.name) / "other-wt"
+        git(self.repo, "worktree", "add", "-q", "--force", str(other), self.branch)
+        r, data = self.run_script("--execute")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.wt.exists())
+        self.assertEqual(git(self.repo, "rev-parse", self.branch), self.head)
+        self.assertEqual(git(other, "rev-parse", "HEAD"), self.head)
+        self.assertTrue(any("another worktree" in n for n in data["notes"]))
+
+    def test_no_pr_and_not_on_main_blocks(self):
+        self.cfg["prs"] = []
+        self.assert_blocked("no PR")
+
+    def test_no_pr_but_merged_into_main_is_ready(self):
+        self.cfg["prs"] = []
+        git(self.repo, "merge", "-q", "--ff-only", self.branch)
+        git(self.repo, "push", "-q", "origin", "main")
+        r, data = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(data["status"], "ready")
+
+    def test_busy_agent_in_other_pane_blocks(self):
+        self.cfg["panes"][1]["agent_status"] = "blocked"
+        self.assert_blocked("w9:p2")
+
+    def test_refuses_main_checkout(self):
+        self.cfg["workspace"]["result"]["workspace"]["worktree"]["is_linked_worktree"] = False
+        r, _ = self.run_script("--execute")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("main checkout", r.stderr)
+        self.assert_untouched()
+
+
+    # --- Rex ----------------------------------------------------------------
+
+    def use_rex(self, blocks=None, record=True, worktree=None, branch=None):
+        for key in ("HERDR_ENV", "HERDR_WORKSPACE_ID", "HERDR_PANE_ID"):
+            self.env.pop(key)
+        state = Path(self.temp.name) / "state"
+        self.env.update(REX_BLOCK="block:self", OWNER_PID=str(os.getpid()),
+                        XDG_STATE_HOME=str(state))
+        self.cfg["rex_blocks"] = blocks or {"block:self": "working", "block:peer": "idle"}
+        self.record = state / "ai-kit" / "rex-sessions" / "session_s9.json"
+        if record:  # what start-task-agent writes for the session it created
+            self.record.parent.mkdir(parents=True, mode=0o700)
+            self.record.write_text(json.dumps(
+                {"session_id": "session:s9",
+                 "worktree": os.path.realpath(worktree or self.wt),
+                 "branch": branch or self.branch}))
+
+    def run_rex(self, *extra, cwd=None, workspace="session:s9"):
+        self.cfg_path.write_text(json.dumps(self.cfg))
+        ws = ["--workspace", workspace] if workspace else []
+        r = subprocess.run(["bash", str(SCRIPT), *ws, *extra], env=self.env, cwd=cwd or self.wt,
+                           text=True, capture_output=True, check=False)
+        out = json.loads(r.stdout) if r.stdout.strip().startswith("{") else None
+        return r, out
+
+    def assert_rex_untouched(self):
+        self.assertTrue(self.wt.exists())
+        self.assertFalse(any(c[:2] == ["rex", "kill"] for c in self.calls()))
+
+    def test_rex_ready_uses_the_recorded_worktree(self):
+        self.use_rex()
+        r, out = self.run_rex(cwd=self.bin)  # the caller's cwd doesn't matter
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((out["status"], out["workspace_id"], out["label"]),
+                         ("ready", "session:s9", "TST-1 thing"))
+        self.assertEqual(os.path.realpath(out["worktree"]), os.path.realpath(self.wt))
+        self.assertEqual(out["actions"][-1], "rex kill session:s9")
+        self.assertFalse(any(c[0] == "herdr" for c in self.calls()))
+
+    def test_rex_refuses_unrecorded_session(self):
+        self.use_rex(record=False)
+        r, _ = self.run_rex("--execute")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no recorded worktree", r.stderr)
+        self.assert_rex_untouched()
+
+    def test_rex_refuses_worktree_that_disagrees_with_the_record(self):
+        # R1: from worktree A, never remove A while ending session B (recorded for C).
+        other = Path(self.temp.name) / "other-wt"
+        git(self.repo, "worktree", "add", "-q", "-b", f"{self.branch}-other", str(other))
+        self.use_rex(worktree=other, branch=f"{self.branch}-other")
+        r, _ = self.run_rex("--worktree", str(self.wt), "--execute")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("doesn't match", r.stderr)
+        self.assert_rex_untouched()
+        self.assertTrue(other.exists())
+
+    def test_rex_refuses_checkout_recreated_for_another_branch(self):
+        # T1: same path, different checkout: the record's branch no longer matches.
+        self.use_rex(branch="someone/else")
+        r, _ = self.run_rex("--execute")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("was recorded for someone/else", r.stderr)
+        self.assert_rex_untouched()
+
+    def test_rex_matching_worktree_flag_is_accepted(self):
+        self.use_rex()
+        r, out = self.run_rex("--worktree", str(self.wt))
+        self.assertEqual((r.returncode, out["status"]), (0, "ready"), r.stderr)
+
+    def test_rex_refuses_recorded_main_checkout(self):
+        self.use_rex(worktree=self.repo, branch="main")
+        r, _ = self.run_rex("--execute")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("main checkout", r.stderr)
+        self.assertFalse(any(c[:2] == ["rex", "kill"] for c in self.calls()))
+
+    def test_rex_any_pane_but_an_idle_pi_blocks(self):
+        # R2: Rex can't see what a shell or non-pi pane runs, or an unsent draft.
+        self.use_rex()
+        for state in ("working", "draft", "shell"):
+            with self.subTest(state=state):
+                self.log.unlink(missing_ok=True)
+                self.cfg["rex_blocks"] = {"block:self": "working", "block:peer": state}
+                r, out = self.run_rex("--execute")
+                self.assertEqual(r.returncode, 3, r.stderr)
+                self.assertTrue(any("block:peer" in b for b in out["blockers"]), out["blockers"])
+                self.assert_rex_untouched()
+
+    def test_rex_execute_other_session_kills_then_unregisters(self):
+        self.use_rex()
+        r, out = self.run_rex("--execute")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(out["status"], "closed")
+        self.assertFalse(self.wt.exists())
+        self.assertFalse(self.record.exists())
+        rex_calls = [c for c in self.calls() if c[0] == "rex"]
+        self.assertEqual(rex_calls[-1], ["rex", "kill", "session:s9"])
+
+    def test_rex_failed_kill_keeps_record_and_a_rerun_finishes(self):
+        # T4: the worktree is gone but the session lives; the record must survive.
+        self.use_rex()
+        self.cfg["rex_kill_fails"] = True
+        r, out = self.run_rex("--execute")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIsNone(out)  # no "closed" report
+        self.assertIn("re-run to finish", r.stderr)
+        self.assertFalse(self.wt.exists())
+        record = json.loads(self.record.read_text())
+        self.assertTrue(record["closing"])
+        # Re-run: checks panes again, ends the session, drops the record.
+        self.cfg["rex_kill_fails"] = False
+        self.log.unlink()
+        r, out = self.run_rex("--execute", cwd=self.repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(out["status"], "closed")
+        self.assertIn("already removed", " ".join(out["notes"]))
+        self.assertFalse(self.record.exists())
+        self.assertEqual([c for c in self.calls() if c[0] == "rex"][-1],
+                         ["rex", "kill", "session:s9"])
+
+    def test_rex_resume_honours_worktree_assertion(self):
+        # U1: an interrupted close (worktree gone) must still refuse another --worktree.
+        self.use_rex()
+        self.cfg["rex_kill_fails"] = True
+        self.run_rex("--execute")
+        self.assertFalse(self.wt.exists())
+        self.cfg["rex_kill_fails"] = False
+        self.log.unlink()
+        r, _ = self.run_rex("--worktree", str(self.repo), "--execute", cwd=self.repo)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("doesn't match", r.stderr)
+        self.assertFalse(any(c[:2] == ["rex", "kill"] for c in self.calls()))
+        self.assertTrue(json.loads(self.record.read_text())["closing"])
+        # The recorded (now missing) path itself is accepted.
+        r, out = self.run_rex("--worktree", str(self.wt), "--execute", cwd=self.repo)
+        self.assertEqual((r.returncode, out["status"]), (0, "closed"), r.stderr)
+
+    def test_rex_own_session_failed_end_is_not_reported_closed(self):
+        # U3: the pre-kill report for our own session says "closing", not "closed".
+        self.use_rex()
+        self.cfg.update(rex_my_session="session:s9", rex_kill_fails=True)
+        r, out = self.run_rex("--execute")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(out["status"], "closing")
+        self.assertIn("re-run to finish", r.stderr)
+        self.assertTrue(json.loads(self.record.read_text())["closing"])
+
+    def test_rex_own_session_reports_before_ending_itself(self):
+        self.use_rex()
+        self.cfg["rex_my_session"] = "session:s9"
+        r, out = self.run_rex("--execute")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(out["status"], "closing")
+        # Ending our own session ends this process, so the record (marked closing) is
+        # still there; the session id is never reused.
+        self.assertTrue(json.loads(self.record.read_text())["closing"])
+        self.assertEqual([c for c in self.calls() if c[0] == "rex"][-1],
+                         ["rex", "kill", "session:s9"])
+
+if __name__ == "__main__":
+    unittest.main()

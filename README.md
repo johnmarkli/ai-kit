@@ -171,9 +171,9 @@ ln -sfn "$(pwd)/skills" ~/.omp/agent/skills
 If you use a custom Pi agent dir, set `PI_CODING_AGENT_DIR` and symlink there instead.
 If you use a custom Omp agent dir, set `OMP_CODING_AGENT_DIR` and symlink there instead.
 
-## Peer review and response planning (pi + herdr)
+## Peer review and response planning (pi + herdr or Rex)
 
-From a persistent pi session running inside herdr:
+From a persistent pi session running inside herdr or Rex:
 
 ```text
 /skill:review-and-plan
@@ -187,7 +187,13 @@ The original agent waits for both, verifies each finding, then proposes fixes an
 optional simplifications for approval. Neither agent implements or publishes the
 review automatically. The reviewer pane stays open for inspection.
 
-Requires `herdr`, `pi`, `jq`, `run-agent` (and its `yq` dependency), an available
+If this workspace already has a reviewer for the same repo (a pane labelled
+`review-and-plan <run-id>`, found by `scripts/find-reviewer.sh`), it's reused instead
+of opening a new pane: a re-review from the last reviewed head for the same PR, or a
+full review for a different one. Each request writes its report to a file; completed
+reviews are logged in the run dir's `reviews.jsonl`.
+
+Requires `herdr` or `rex`, `pi`, `jq`, `run-agent` (and its `yq` dependency), an available
 `openai/gpt-6.2-sol` model, and `gh` (`glab` for GitLab). Conversation snapshots and handoffs remain local under
 `/tmp/review-and-plan-$UID/`, a validated caller-owned `0700` directory. Existing
 symlink, foreign-owned, or non-private roots are rejected rather than repaired.
@@ -200,7 +206,43 @@ Launcher checks (mocked commands; no live panes or paid model calls):
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s skills/review-and-plan/tests -v
 bash -n skills/review-and-plan/scripts/start-review.sh
+bash -n skills/review-and-plan/scripts/find-reviewer.sh
 bash -n skills/review-and-plan/scripts/private-temp-root.sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s skills/_shared/tests -v
+```
+
+Pane control goes through `skills/_shared/agent-mux.sh`, which works under herdr and
+Rex. Rex has no agent detection, so its readiness checks are best effort; see
+"Known limits" at the top of that script.
+
+## Close a finished workspace (herdr or Rex)
+
+```text
+/skill:close-workspace
+```
+
+Checks the current (or named) herdr worktree workspace or Rex session for outstanding work
+(under Rex, only sessions `start-task-agent` created and recorded with their worktree):
+uncommitted/untracked changes, non-build ignored files, branch stashes, local commits
+not in the PR, an open PR with failing/pending/missing CI or unresolved threads, busy
+agents, unfinished plans, and an open Linear ticket. If anything is outstanding it
+reports and stops. Otherwise it removes the worktree (no `--force`), deletes the local
+branch (kept while the PR is open or checked out elsewhere), prunes remotes, and
+closes the workspace (Rex: ends the session) last. Temp dirs under `/tmp` are listed, never deleted (they can
+be shared across workspaces). The script is check-only unless passed `--execute`.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s skills/close-workspace/tests -v
+bash -n skills/close-workspace/scripts/close-workspace.sh
+```
+
+Covered launches keep text out of argv: pi gets the profile context as a file path,
+and `start-task-agent` passes prompts by reference (`@<file>` for pi/omp). Claude/omp
+profile text and prompts passed directly to `run-agent` are still literal arguments,
+so the "no pattern-based kills" rule (indigo profile) is the real protection:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests -v
 ```
 
 ## Notes

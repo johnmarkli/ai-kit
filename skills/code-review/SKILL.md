@@ -18,6 +18,9 @@ Use this skill when asked to:
 - related issue or ticket context
 - test results (unit/integration/e2e) and CI status
 - constraints (backward compatibility, performance, security)
+- repository instructions (`CLAUDE.md`, `AGENTS.md`, `docs/`) and the closest existing
+  implementation of the same kind of thing
+- other in-flight work touching the same files (e.g. `gh pr list --search <path>`)
 
 If context is missing, ask concise clarifying questions.
 
@@ -52,11 +55,34 @@ If context is missing, ask concise clarifying questions.
 - Call out missing tests explicitly.
 
 7. Evaluate maintainability
-- Naming clarity, complexity, cohesion, duplication.
+- Naming clarity, complexity, cohesion (duplication: see step 8).
 - API consistency and backward compatibility.
 - Adherence to existing project conventions.
 
-8. Produce prioritized feedback
+8. Design and judgment
+Agents are usually good at correctness; most misses are judgment calls and patterns.
+- **Reuse:** does a new component/function/hook/model duplicate or overlap one that
+  exists? Search for it. Prefer extending (refactoring if needed) over a one-off.
+- **Abstraction:** right size and granularity? A wrapper/boilerplate layer that adds
+  nothing, or a one-off that should be general? Names scoped to the concept rather
+  than to one caller? (General *names*, not speculative machinery.)
+- **Placement:** does the logic live in the right layer, or wherever was convenient
+  (call site, open file, entry point)?
+- **Rule drift:** copies of the same list/mapping/logic. Consolidate, or add an
+  exhaustiveness/drift check if they must stay separate.
+- **Implicit side effects:** hidden writes, mutation, I/O, or ordering dependencies.
+  Make them explicit in code or remove them.
+- **Real scale:** check against real data sizes, traffic and query patterns. Will it
+  hold up? Conversely, is it overbuilt for the actual load?
+- **Scope:** solves the actual requirement end to end, without dragging in a redesign.
+- **Docs:** stale, inconsistent, or duplicated docs/instructions. Code over docs; flag
+  repo instructions the change makes stale.
+
+A concrete defect found here (duplication that will drift, a hidden side effect, a
+query that won't scale) is a normal finding with severity. A genuine tradeoff with no
+clear right answer is a **review point** for a human (see output).
+
+9. Produce prioritized feedback
 - Tag each finding by severity: `high`, `medium`, `low`, `nit`.
 - Include file path, approximate location, why it matters, and concrete fix suggestion.
 - Separate blocking issues from follow-up improvements.
@@ -64,13 +90,22 @@ If context is missing, ask concise clarifying questions.
 ## Output format
 Use this structure:
 
-1. **Summary** (2-5 bullets)
+1. **Summary** (2-5 bullets): intent, and **scope**, including what it deliberately
+   doesn't cover
 2. **Blocking issues** (if any)
    - Severity, path, issue, suggested fix
 3. **Non-blocking improvements**
-4. **Test gaps**
-5. **Risk assessment**
-6. **Merge recommendation** (`approve`, `approve-with-follow-ups`, `request-changes`)
+4. **Review points** (H1, H2, ...): judgment calls that need a human, each with the
+   options and your recommendation
+5. **Verification**: what was actually run (tests, e2e runs, output), what's left to
+   CI, and what remains unverified; plus test gaps
+6. **Pattern changes**: departures from existing behavior or conventions
+7. **Risk**: who/what it touches, failure modes, blast radius; rollout and revert
+   (flags, ramp, how to verify in prod) when relevant
+8. **Overlaps**: in-flight work touching the same area; deferred items and why
+9. **Merge recommendation** (`approve`, `approve-with-follow-ups`, `request-changes`)
+
+Omit sections 6-8 when empty.
 
 ## Guardrails
 - Do not invent behavior not present in the diff.

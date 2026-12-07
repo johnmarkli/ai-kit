@@ -86,14 +86,18 @@ LABEL="${LABEL:-$(label_from_branch "$BRANCH")}"
 REPO_NAME="$(basename "$(dirname "$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)")")"
 WT_PATH="${WORKTREE_ROOT:-$HOME/.herdr/worktrees}/$REPO_NAME/${BRANCH//\//-}"
 
-printf -v AGENT_CMD 'run-agent --agent %q --profile %q -- "$(cat %q)"' "$AGENT" "$PROFILE" "$PROMPT_FILE"
+# Pass the prompt by reference, never inline: inlined text lands in the agent's argv,
+# where a stray `pkill -f <word>` from any workspace can match and kill the session.
+case "$AGENT" in
+  pi|omp) INITIAL="@$PROMPT_FILE" ;;  # file arg becomes the first message
+  *) INITIAL="Read $PROMPT_FILE and follow it." ;;
+esac
+printf -v AGENT_CMD 'run-agent --agent %q --profile %q -- %q' "$AGENT" "$PROFILE" "$INITIAL"
 if [ "$BACKEND" = rex ]; then
   # Rex: start the agent in an existing checkout without recreating it, launched the
-  # same way as new-session (interactive env, shell afterwards); the prompt is read
-  # from its file when the command runs.
+  # same way as new-session (interactive env, shell afterwards).
   REX_RECOVER="$(bash "$MUX" launch-command --label "$LABEL" --cwd "$WT_PATH" -- \
-    bash -c 'run-agent --agent "$1" --profile "$2" -- "$(cat "$3")"' start-task-agent \
-    "$AGENT" "$PROFILE" "$PROMPT_FILE")"
+    run-agent --agent "$AGENT" --profile "$PROFILE" -- "$INITIAL")"
 fi
 
 if git -C "$REPO" show-ref --verify --quiet "refs/heads/$BRANCH"; then
@@ -137,11 +141,14 @@ else
   wt_path="$WT_PATH"
   # Keep the worktree on failure: the session may exist even if Rex reported an error.
   session_json="$(bash "$MUX" new-session --label "$LABEL" --cwd "$wt_path" ${FOCUS/--no-focus/} -- \
-    run-agent --agent "$AGENT" --profile "$PROFILE" -- "$(cat "$PROMPT_FILE")")" ||
+    run-agent --agent "$AGENT" --profile "$PROFILE" -- "$INITIAL")" ||
     die "Rex session launch failed; kept worktree $wt_path on branch $BRANCH. Check 'rex ls' for a
 session named \"$LABEL\" first; if there is none, start the agent with: $REX_RECOVER"
   pane_id="$(jq -r '.pane_id' <<<"$session_json")"
   ws_id="$(jq -r '.workspace_id' <<<"$session_json")"
+  # close-workspace ends this session only together with this worktree.
+  bash "$MUX" register-session "$ws_id" "$wt_path" ||
+    echo "start-task-agent: couldn't record $ws_id -> $wt_path; close-workspace will refuse it" >&2
 fi
 
 jq -n --arg backend "$BACKEND" --arg ws "$ws_id" --arg label "$LABEL" --arg pane "$pane_id" --arg path "$wt_path" --arg branch "$BRANCH" \

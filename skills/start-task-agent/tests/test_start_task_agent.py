@@ -38,7 +38,10 @@ class StartTaskAgentRexTests(unittest.TestCase):
             '#!/usr/bin/env python3\nimport json, os, sys\n'
             'open(os.environ["REX_LOG"], "a").write(json.dumps(sys.argv[1:]) + "\\n")\n'
             'if not os.environ.get("REX_OK"):\n'
-            '    sys.stderr.write("rex: server unavailable\\n"); sys.exit(1)\n')
+            '    sys.stderr.write("rex: server unavailable\\n"); sys.exit(1)\n'
+            'if sys.argv[1:2] == ["new"]:\n'
+            '    print(json.dumps({"session_id": "session:t1",\n'
+            '                      "initial_windows": [{"block_ids": ["block:t1"]}]}))\n')
         for name in ("run-agent", "rex"):
             (bin_dir / name).chmod(0o755)
         self.prompt = root / "prompt.md"
@@ -55,6 +58,19 @@ class StartTaskAgentRexTests(unittest.TestCase):
             ["bash", str(SCRIPT), "--repo", str(self.repo), "--branch", "me/get-1-demo",
              "--prompt-file", str(self.prompt)],
             env=self.env, text=True, capture_output=True, check=False)
+
+    def test_rex_launch_records_session_worktree(self):
+        # R1: close-workspace only ends a Rex session together with its recorded worktree.
+        state = Path(self.temp.name) / "state"
+        self.env.update(REX_OK="1", XDG_STATE_HOME=str(state))
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["workspace_id"], "session:t1")
+        record = json.loads((state / "ai-kit/rex-sessions/session_t1.json").read_text())
+        self.assertEqual(record["session_id"], "session:t1")
+        self.assertEqual(record["worktree"], os.path.realpath(out["worktree"]))
+        self.assertEqual(record["branch"], "me/get-1-demo")
 
     def test_failed_rex_launch_keeps_worktree_and_explains_recovery(self):
         result = self.run_script()
@@ -79,11 +95,15 @@ class StartTaskAgentRexTests(unittest.TestCase):
         rex_args = json.loads(Path(self.env["REX_LOG"]).read_text().splitlines()[0])
         self.assertEqual(rex_args[:5], ["new", "GET-1 demo", "-c", str(wt), "--interactive"])
         launched = rex_args[rex_args.index("--") + 1 :]
-        # ...and what Rex would run hands run-agent the prompt file's exact contents.
+        # ...and what Rex would run hands run-agent the prompt by reference (@file),
+        # never its contents, which would land in argv (see #8).
         subprocess.run(launched, env={**self.env, "SHELL": "/usr/bin/true"}, check=True)
         agent_args = json.loads(Path(self.env["AGENT_LOG"]).read_text())
-        self.assertEqual(agent_args, ["--agent", "pi", "--profile", "default", "--",
-                                      self.prompt.read_text().rstrip("\n")])
+        self.assertEqual(agent_args[:5], ["--agent", "pi", "--profile", "default", "--"])
+        self.assertEqual(os.path.realpath(agent_args[5].removeprefix("@")),
+                         os.path.realpath(self.prompt))
+        self.assertTrue(agent_args[5].startswith("@"))
+        self.assertNotIn("do the thing", " ".join(agent_args))
 
 
 if __name__ == "__main__":

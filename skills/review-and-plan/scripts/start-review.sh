@@ -57,13 +57,23 @@ CMD=(run-agent --profile indigo --agent pi --no-update -- "" --
   --fork "$RUN_DIR/parent.jsonl"
   --model openai/gpt-6.2-sol
   --append-system-prompt "$RUN_DIR/context.md")
+# The pane label is the reviewer's identity for reuse (find-reviewer.sh): it survives
+# restarts inside the pane and disappears with it. It links back to this run dir,
+# whose reviewer.json records pane, backend, workspace and cwd (Rex doesn't report a
+# pane's cwd). It's applied before anything runs in the pane.
+LABEL="review-and-plan ${RUN_DIR##*/run.}"
 # Opens left of this pane without stealing focus; prints the pane id even if the
 # launch itself then fails, so the trap can report it.
-PANE="$(bash "$MUX" split-left --cwd "$PWD" -- "${CMD[@]}")"
+PANE="$(bash "$MUX" split-left --cwd "$PWD" --label "$LABEL" -- "${CMD[@]}")"
+WS="$(bash "$MUX" workspace 2>/dev/null || true)"
+jq -n --arg pane "$PANE" --arg parent "$PARENT" --arg ws "$WS" --arg backend "$BACKEND" \
+  --arg cwd "$PWD" --arg label "$LABEL" \
+  '{pane_id:$pane, parent_pane_id:$parent, workspace_id:$ws, backend:$backend, cwd:$cwd,
+    label:$label, model:"openai/gpt-6.2-sol", created_at:(now | todate)}' > "$RUN_DIR/reviewer.json"
 
 # Launch acknowledges queuing, not agent readiness; the caller must check it.
 jq -n --arg pane "$PANE" --arg parent "$PARENT" --arg backend "$BACKEND" \
-  --arg dir "$RUN_DIR" --arg cwd "$PWD" \
-  '{pane_id:$pane, parent_pane_id:$parent, backend:$backend, agent:"pi", profile:"indigo", cwd:$cwd,
+  --arg dir "$RUN_DIR" --arg cwd "$PWD" --arg label "$LABEL" \
+  '{pane_id:$pane, parent_pane_id:$parent, backend:$backend, label:$label, agent:"pi", profile:"indigo", cwd:$cwd,
     launch_status:"queued", model:"openai/gpt-6.2-sol", run_dir:$dir,
     prompt_file:($dir + "/prompt.md")}'

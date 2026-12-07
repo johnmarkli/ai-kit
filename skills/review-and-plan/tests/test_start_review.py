@@ -16,7 +16,8 @@ class StartReviewTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="review-and-plan-tests-")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        # Resolve symlinks (macOS /var -> /private/var): bash reports the physical $PWD.
+        self.root = Path(self.temp.name).resolve()
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.log = self.root / "calls.jsonl"
@@ -51,8 +52,12 @@ elif args[:2] == ['pane', 'split']:
     print(json.dumps({'result': {'pane': {'pane_id': 'w1:p2'}}}))
 elif args[:2] == ['pane', 'run'] and os.environ.get('FAIL_START'):
     sys.exit(1)
+elif args[:2] == ['pane', 'rename'] and os.environ.get('FAIL_RENAME'):
+    sys.exit(1)
 elif args[:2] == ['pane', 'swap'] and os.environ.get('FAIL_SWAP'):
     sys.exit(1)
+elif name == 'rex' and args[:2] == ['session', 'inspect']:
+    print(json.dumps({'session_id': 'session:s1'}))
 elif name == 'rex' and 'split' in args:
     if os.environ.get('FAIL_START'):
         sys.exit(1)
@@ -126,6 +131,16 @@ else:
         self.assertEqual(context.read_text(), self.context.read_text())
         self.assertEqual(data["pane_id"], "w1:p2")
         self.assertEqual(data["parent_pane_id"], "w1:p1")
+        # Labelled for reuse by find-reviewer.sh, linking back to this run dir.
+        run_id = Path(data["run_dir"]).name.removeprefix("run.")
+        rename = next(c for c in calls if c[:3] == ["herdr", "pane", "rename"])
+        self.assertEqual(rename[3:], ["w1:p2", f"review-and-plan {run_id}"])
+        # R4: labelled before the swap and before anything runs in the pane, as in #8.
+        order = [c[2] for c in calls if c[:2] == ["herdr", "pane"]]
+        self.assertEqual(order, ["split", "rename", "swap", "run"])
+        self.assertEqual(data["label"], f"review-and-plan {run_id}")
+        reviewer = json.loads((Path(data["run_dir"]) / "reviewer.json").read_text())
+        self.assertEqual((reviewer["pane_id"], reviewer["cwd"]), ("w1:p2", str(self.root)))
         self.assertEqual(Path(data["prompt_file"]).read_text(), self.prompt.read_text())
         run_dir = Path(data["run_dir"])
         self.assertEqual(run_dir.stat().st_mode & 0o777, 0o700)
@@ -170,6 +185,17 @@ else:
         self.assertEqual(data["pane_id"], "block:new")
         self.assertEqual(data["parent_pane_id"], "block:parent")
         self.assertEqual(data["backend"], "rex")
+        # The reviewer is labelled for reuse, and reviewer.json records its cwd (Rex
+        # reports none) for find-reviewer.sh.
+        run_id = Path(data["run_dir"]).name.removeprefix("run.")
+        # The label is applied by the split itself, before the reviewer starts.
+        self.assertEqual(split[split.index("--label") + 1], f"review-and-plan {run_id}")
+        self.assertLess(split.index("--label"), split.index("--"))
+        self.assertFalse(any(c[:3] == ["rex", "block", "rename"] for c in calls))
+        reviewer = json.loads((Path(data["run_dir"]) / "reviewer.json").read_text())
+        self.assertEqual((reviewer["pane_id"], reviewer["backend"], reviewer["workspace_id"]),
+                         ("block:new", "rex", "session:s1"))
+        self.assertEqual(reviewer["cwd"], str(self.root))
         self.assertFalse(any(c[0] == "rex" and "send" in c for c in calls))
 
     def test_swap_failure_still_reports_pane(self):
@@ -180,6 +206,16 @@ else:
         calls = self.calls()
         self.assertFalse(any(c[:3] == ["herdr", "pane", "run"] for c in calls))
         self.assertFalse(any("close" in c for c in calls))
+        for line in result.stderr.splitlines():
+            if line.startswith("run_dir="):
+                shutil.rmtree(line.removeprefix("run_dir="))
+
+    def test_rename_failure_launches_nothing(self):
+        self.env["FAIL_RENAME"] = "1"
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("reviewer pane=w1:p2", result.stderr)
+        self.assertFalse(any(c[:3] == ["herdr", "pane", "run"] for c in self.calls()))
         for line in result.stderr.splitlines():
             if line.startswith("run_dir="):
                 shutil.rmtree(line.removeprefix("run_dir="))

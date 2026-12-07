@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -38,6 +39,18 @@ if name == 'rex':
     elif args[:2] == ['do', 'com.superlogical.terminal.title']:
         print(json.dumps({'title': os.environ.get('TITLE', ''),
                           'owner': {'pid': int(os.environ['OWNER_PID']), 'name': 'node'}}))
+    elif args[:1] == ['ls']:
+        if os.environ.get('REX_LS_FAIL'):
+            sys.exit(1)
+        print(json.dumps({'sessions': [{'session_id': x}
+                                       for x in os.environ.get('REX_SESSIONS', '').split(',') if x]}))
+    elif args[:2] == ['block', 'ls']:
+        print(json.dumps({'blocks': [
+            {'block_id': 'block:b1', 'label': 'review-and-plan X1',
+             'creator_name': 'com.superlogical.terminal'},
+            {'block_id': 'block:b2', 'label': '', 'creator_name': 'com.superlogical.terminal'}]}))
+    elif args[0] == 'split':
+        print(json.dumps({'block_ids': ['block:new', 'block:self']}))
     elif args[0] == 'new':
         print(json.dumps({'session_id': 'session:s1',
                           'initial_windows': [{'block_ids': ['block:b1']}]}))
@@ -139,6 +152,22 @@ class AgentMuxTests(unittest.TestCase):
         finally:
             agent.kill()
             agent.wait()
+
+    def test_rex_unknown_when_title_owner_is_a_zombie(self):
+        # Z1: an exited owner that hasn't been reaped keeps its pid and ps entry.
+        # Independent of /bin/sh: any child we don't wait() for becomes a zombie.
+        child = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(child.wait)
+        child.kill()
+        for _ in range(50):  # wait until the kernel reports it as a zombie
+            stat = subprocess.run(["ps", "-o", "stat=", "-p", str(child.pid)],
+                                  capture_output=True, text=True).stdout.strip()
+            if stat.startswith("Z"):
+                break
+            time.sleep(0.05)
+        self.assertTrue(stat.startswith("Z"), stat)
+        self.env["OWNER_PID"] = str(child.pid)
+        self.assertEqual(self.status(), "unknown")
 
     def test_rex_unknown_when_title_is_not_pi(self):
         self.env["TITLE"] = "zsh"
@@ -366,6 +395,124 @@ class AgentMuxTests(unittest.TestCase):
         result = self.mux("wait", "w1:p2", "--timeout", "5000")
         self.assertEqual(result.returncode, 3)
         self.assertEqual(result.stdout.strip(), "idle")
+
+    # --- session records, panes, labels -----------------------------------------
+
+    def git_worktree(self, name="wt", branch="me/task"):
+        wt = self.root / name
+        subprocess.run(["git", "init", "-q", "-b", branch, str(wt)], check=True)
+        return wt
+
+    def test_rex_session_record_roundtrip(self):
+        self.env["XDG_STATE_HOME"] = str(self.root / "state")
+        wt = self.git_worktree()
+        self.assertEqual(self.mux("session-record", "session:s1").returncode, 1)
+        self.assertEqual(self.mux("register-session", "session:s1", str(wt)).returncode, 0)
+        rec = json.loads(self.mux("session-record", "session:s1").stdout)
+        self.assertEqual((rec["worktree"], rec["branch"]), (os.path.realpath(wt), "me/task"))
+        folder = self.root / "state/ai-kit/rex-sessions"
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.mux("register-session", "session:s1", "--closing").returncode, 0)
+        self.assertTrue(json.loads(self.mux("session-record", "session:s1").stdout)["closing"])
+        self.assertEqual(self.mux("session-record", "session:s2").returncode, 1)
+        self.mux("unregister-session", "session:s1")
+        self.assertEqual(self.mux("session-record", "session:s1").returncode, 1)
+        self.assertEqual([p.name for p in folder.iterdir()], [])  # no temp files left
+
+    def test_rex_session_record_reregistering_keeps_closing_and_branch(self):
+        # U2: the same binding is a no-op (keeps a closing mark); another branch is refused.
+        self.env["XDG_STATE_HOME"] = str(self.root / "state")
+        wt = self.git_worktree()
+        self.mux("register-session", "session:s1", str(wt))
+        self.mux("register-session", "session:s1", "--closing")
+        again = self.mux("register-session", "session:s1", str(wt))
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertTrue(json.loads(self.mux("session-record", "session:s1").stdout)["closing"])
+        subprocess.run(["git", "-C", str(wt), "checkout", "-q", "-b", "other/branch"], check=True)
+        result = self.mux("register-session", "session:s1", str(wt))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("already recorded for branch me/task", result.stderr)
+
+    def test_rex_register_drops_records_of_ended_sessions(self):
+        self.env["XDG_STATE_HOME"] = str(self.root / "state")
+        a, b, c = (self.git_worktree(n) for n in "abc")
+        self.env["REX_SESSIONS"] = "session:s1,session:s2"
+        self.mux("register-session", "session:s1", str(a))
+        self.mux("register-session", "session:s2", str(b))
+        # s2 has ended; registering s3 drops its record but keeps the live s1.
+        self.env["REX_SESSIONS"] = "session:s1,session:s3"
+        self.assertEqual(self.mux("register-session", "session:s3", str(c)).returncode, 0)
+        self.assertEqual(self.mux("session-record", "session:s1").returncode, 0)
+        self.assertNotEqual(self.mux("session-record", "session:s2").returncode, 0)
+        # An unreachable server must not look like "every session ended".
+        self.env["REX_LS_FAIL"] = "1"
+        self.mux("register-session", "session:s4", str(self.git_worktree("d")))
+        self.assertEqual(self.mux("session-record", "session:s1").returncode, 0)
+
+    def test_rex_session_record_refuses_rebinding(self):
+        self.env["XDG_STATE_HOME"] = str(self.root / "state")
+        a, b = self.git_worktree("a"), self.git_worktree("b")
+        self.assertEqual(self.mux("register-session", "session:s1", str(a)).returncode, 0)
+        again = self.mux("register-session", "session:s1", str(a))
+        self.assertEqual(again.returncode, 0, again.stderr)
+        result = self.mux("register-session", "session:s1", str(b))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("already recorded for another worktree", result.stderr)
+
+    def test_rex_session_record_refuses_unsafe_storage(self):
+        wt = self.git_worktree()
+        # A symlinked records folder (e.g. pointing somewhere shared) is refused...
+        real = self.root / "elsewhere"
+        real.mkdir(mode=0o700)
+        state = self.root / "state1"
+        (state / "ai-kit").mkdir(parents=True)
+        (state / "ai-kit/rex-sessions").symlink_to(real)
+        result = self.mux("register-session", "session:s1", str(wt),
+                          env={"XDG_STATE_HOME": str(state)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("isn't a real directory", result.stderr)
+        # A symlinked parent is refused before anything is created through it.
+        target = self.root / "target"
+        target.mkdir()
+        state = self.root / "state3"
+        state.mkdir()
+        (state / "ai-kit").symlink_to(target)
+        result = self.mux("register-session", "session:s1", str(wt),
+                          env={"XDG_STATE_HOME": str(state)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(target.iterdir()), [])
+        # ...and so is one others can read or write.
+        state = self.root / "state2"
+        (state / "ai-kit/rex-sessions").mkdir(parents=True)
+        (state / "ai-kit/rex-sessions").chmod(0o755)
+        result = self.mux("register-session", "session:s1", str(wt),
+                          env={"XDG_STATE_HOME": str(state)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("isn't private", result.stderr)
+
+    def test_session_record_is_rex_only(self):
+        self.env.pop("REX_BLOCK")
+        self.env.update(HERDR_ENV="1", HERDR_PANE_ID="w1:p1")
+        result = self.mux("register-session", "w1", str(self.root))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Rex only", result.stderr)
+
+    def test_rex_panes_report_state_and_title(self):
+        self.screen.write_text(f"{BORDER}\nunsent\n{BORDER}\n{FOOTER}")
+        result = self.mux("panes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        panes = json.loads(result.stdout)
+        self.assertEqual(panes[0], {"pane_id": "block:b1", "label": "review-and-plan X1",
+                                    "cwd": None, "agent": "pi", "agent_status": "idle",
+                                    "state": "draft", "title": "π - repo"})
+        self.assertIsNone(panes[1]["label"])
+
+    def test_split_left_label_is_set_with_the_split(self):
+        result = self.mux("split-left", "--label", "review-and-plan X1", "--", "true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        split = next(c for c in self.calls() if c[:2] == ["rex", "split"])
+        self.assertEqual(split[split.index("--label") + 1], "review-and-plan X1")
+        self.assertLess(split.index("--label"), split.index("--"))
 
     def test_refuses_outside_herdr_and_rex(self):
         self.env.pop("REX_BLOCK")

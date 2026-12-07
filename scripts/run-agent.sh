@@ -359,7 +359,10 @@ case "$AGENT" in
 
     warn_skills_link "Pi" "$PI_SKILLS_LINK" "$ALL_SKILLS_DIR" "$PI_CREATE_HINT"
 
-    CMD=(pi --append-system-prompt "$(<"$CTX_FILE")")
+    # Path, not contents: pi reads an existing path as a file, and the profile text
+    # stays out of argv where `pkill -f <word>` could match it. The file lives until
+    # this wrapper exits, which waits for pi.
+    CMD=(pi --append-system-prompt "$CTX_FILE")
     [[ ${#AGENT_ARGS[@]} -gt 0 ]] && CMD+=("${AGENT_ARGS[@]}")
     [[ -n "$PROMPT" ]] && CMD+=("$PROMPT")
 

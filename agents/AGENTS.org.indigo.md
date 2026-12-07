@@ -1,7 +1,9 @@
 # AGENTS Org Conventions (indigo)
 
 Org defaults for the `IndigoIO/project-indigo` monorepo (`~/indigo/project-indigo`).
-Repo `CLAUDE.md` + `docs/` are canonical; when they disagree with this file, the repo wins.
+Repo `CLAUDE.md` + `docs/` are canonical; when they disagree with this file, the repo wins —
+except **Personal workflow** below (local testing, PR + review loop), which overrides repo
+skills such as `pr-cycle` and the "run `./prefly.sh` after every change" rule.
 
 ## Domain (one paragraph)
 
@@ -34,18 +36,75 @@ inquiry → pre-appointment (MRR + HOI) → appointment (exam) → post-appointm
 
 ## Git / PR workflow
 
-- Remotes: `origin` = personal fork, `fork` = `IndigoIO/project-indigo`. Branch **before** editing: `git fetch fork main && git checkout -b <branch> fork/main`.
-- Push `git push fork <branch>`. PR: `gh pr create --repo IndigoIO/project-indigo --head <branch> --title "[Surface] Action: description"` — tag by product surface (`[MRR]`, `[Assessment]`); eng layer only for cross-cutting (`[CDK]`, `[Docs]`); `[Schema]` for schema-only.
+- Remotes: use whichever remote points at `IndigoIO/project-indigo` (`git remote -v`; `origin` on this machine, `fork` in some setups). Below, `<remote>` = that remote. Branch **before** editing: `git fetch <remote> main && git checkout -b <branch> <remote>/main`.
+- Push `git push <remote> <branch>`. PR: `gh pr create --repo IndigoIO/project-indigo --head <branch> --assignee @me --title "[Surface] Action: description"` — tag by product surface (`[MRR]`, `[Assessment]`); eng layer only for cross-cutting (`[CDK]`, `[Docs]`); `[Schema]` for schema-only.
 - Iterate with new commits — no `--amend`/force-push on open PRs. Squash-merge after approval. Hotfix sync-backs (`prod`→`main`) use a merge commit, never squash.
 - Changing a prompt of a registered feature requires a `PROMPT_CHANGELOG.md` entry in the same PR (CI gate).
-- `pr-cycle` skill automates the loop.
+- `pr-cycle` skill automates the loop (subject to **Personal workflow** overrides).
 
 ## Gate + testing
 
-- `./prefly.sh` (add `--portal` for frontend) after every change: lint, format, typecheck, tests, doc regen. `--full-tests` for everything.
+- `./prefly.sh` = full gate (lint, format, typecheck, tests, doc regen; `--portal` adds frontend + `tsc`). It's slow — see **Personal workflow** for when to run it.
 - Python: `uv` workspace, py 3.12. `uv run pytest -m "not manual and not integration"` (don't exclude asyncio).
 - Favor E2E anchors over mocks: run the colocated `manual_test.py` (`uv run python -m <path>.manual_test`) against dev; integration tests in `*/tests/integration/` (`--local` runs in-process). Unit suite stays lean.
 - Portal: `cd portal && npm test`; Playwright for browser flows. Zero `tsc` errors; Biome, not ESLint/Prettier.
+
+## Personal workflow (overrides repo skills)
+
+### Local testing: fast checks only, CI does the rest
+- Run locally only checks that are fast (< ~3 min) **and** scoped to the change:
+  ruff/Biome lint + format on changed files, `uv run pytest <changed/affected test paths>`,
+  `cd portal && npx vitest run <changed files>`-style focused tests.
+- Skip locally, leave to CI: full `./prefly.sh` (normally slow), `tsc` / `prefly --portal`,
+  `--full-tests`, integration tests, Playwright, `manual_test.py` against dev, and any
+  regression run over unrelated areas. Run one anyway only if CI doesn't cover it or I ask.
+- After pushing, poll CI (`gh pr checks <n> --repo IndigoIO/project-indigo`, or
+  `--watch` in the background). Report pending, no checks, and failing separately.
+  On failure: diagnose read-only (`gh run view <run-id> --log-failed`) and fold it into
+  the review plan (below); fix only after approval. Once a plan is approved, fixing CI
+  failures caused by the approved changes is covered; anything else, ask first.
+- PR `## Verification` says what ran locally and what's left to CI.
+
+### Stopping prefly (or any long local check) safely
+- Launch long checks in their own process group and record the PID. Keep `setsid` as its
+  own statement (`a && setsid … &` backgrounds a subshell, so `$!` is the wrong PID):
+  `mkdir -p /tmp/<branch>; setsid ./prefly.sh > /tmp/<branch>/prefly.log 2>&1 & echo $!`.
+  Confirm with `ps -o pid=,pgid= -p <pid>` (pid == pgid).
+- When I say "skip local prefly" (or to stop a check): `kill -- -<recorded pid>` (the
+  group) — nothing else.
+- No recorded PID: list with `pgrep -a -f prefly.sh`, drop your own process and its
+  ancestors (pi, the shell, herdr/Rex), and `kill` only explicit PIDs you've verified.
+- **Never** `pkill -f`, `killall`, `kill 0`, `kill -- -$$`, or any name/pattern-based kill:
+  patterns like `prefly` can match pi's own command line or other workspaces' runs and
+  take down the current session.
+
+### After implementing: PR, then peer review
+1. Fast local checks (above) → commit → `git push <remote> <branch>`.
+2. Open a normal (non-draft) PR assigned to me: `gh pr create … --assignee @me`.
+   If assignment fails (`gh pr edit` doesn't work on this repo), use
+   `gh api repos/IndigoIO/project-indigo/issues/<n>/assignees -f 'assignees[]=johnmarkli'`.
+3. Run `/skill:review-and-plan` — this overrides `pr-cycle`'s "review only when asked".
+   While the reviewer runs, poll CI read-only; don't edit or move HEAD.
+4. Present the review plan with any CI failures folded into **Required fixes**, and wait
+   for approval before fixing either (same rule as CI polling above). Approved fixes
+   land as new commits.
+5. If review-and-plan can't run (not pi, not in herdr or Rex, no session file), say so and run
+   the `code-review` skill locally instead; don't block the PR on it.
+6. Never merge without explicit approval. When done, `/skill:close-workspace`.
+
+### Merging without breaking stacked PRs
+- Merge with `gh pr merge <n> --repo IndigoIO/project-indigo --squash` — **never
+  `--delete-branch`** (overrides `pr-cycle`). The repo auto-deletes merged head
+  branches, and then GitHub retargets PRs based on them. `--delete-branch` deletes the
+  ref through the API instead, which closes every open PR stacked on it.
+- Before merging, check for dependents:
+  `gh pr list --repo IndigoIO/project-indigo --base <head-branch> --state open`.
+  If any, retarget each to the merging PR's base first
+  (`gh api -X PATCH repos/IndigoIO/project-indigo/pulls/<dep> -f base=<base>`; `gh pr
+  edit` fails on this repo). After merging, confirm they're still open. For `gh stack`
+  stacks, use `gh stack merge` per the `stacked-prs` skill.
+- Never delete a remote branch that's the base of an open PR (`git push --delete`,
+  `gh api -X DELETE …/git/refs/…`). Local cleanup is `git branch -D` + `git fetch --prune`.
 
 ## Code conventions
 
