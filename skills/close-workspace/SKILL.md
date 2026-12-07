@@ -28,6 +28,9 @@ file. Your job is the judgment checks the script can't see, and the report.
   inside that tab. Show the user the tab, worktree and branch; only after they confirm
   the pair, run the printed `bash "$MUX" register-session <session> <worktree> --window
   <tab>` and re-run the checks. Never guess a worktree for a tab you aren't running in.
+  If you know the tab's agent pane, append `--pane <block>`: records with a pane are
+  protected against a later takeover even if the tab moves sessions; without one, only
+  the (non-atomic) tab scan guards it.
 - A tab closed by hand leaves its record behind (harmless); remove it with
   `bash "$MUX" unregister-session window:…` if the user wants it tidied.
 - **Rex** can't see what a non-pi pane is running, so any other pane that isn't pi with
