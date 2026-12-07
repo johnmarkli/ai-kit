@@ -13,7 +13,9 @@
 #   agent-mux.sh new-tab --session S --label L --cwd DIR [--worktree WT] [--focus] -- CMD...
 #                                               # Rex only: new session (or tab in session
 #                                               # S) named L running CMD; with --worktree,
-#                                               # records the tab as WT's task tab. Prints
+#                                               # records the tab as WT's task tab and only
+#                                               # then starts CMD (refused: CMD never runs,
+#                                               # exit 1). Prints
 #                                               # {workspace_id, window_id, pane_id, recorded}
 #   agent-mux.sh run PANE CMDLINE               # type CMDLINE + Enter into PANE's shell
 #   agent-mux.sh read PANE [--lines N]          # recent unwrapped output (default 600)
@@ -31,7 +33,7 @@
 #                                               # (exit 1: no such tab; 2: can't tell)
 #   agent-mux.sh close-workspace WORKSPACE      # close a herdr workspace, or a Rex tab
 #                                               # (window:… id; Rex sessions are never closed)
-#   agent-mux.sh register-session SESSION WORKTREE --window W | register-session W --closing |
+#   agent-mux.sh register-session SESSION WORKTREE --window W [--pane B] | register-session W --closing |
 #                session-record (W | --worktree WT) | unregister-session W
 #                                               # Rex only: task tab -> worktree+branch records
 #
@@ -86,6 +88,24 @@ rexb() { local b="$1" sub="$2"; shift 2; rex "$sub" -s "$b" -b "$b" "$@"; }
 # CMD the same environment as that shell, including ~/.zshrc.
 rex_launch() {
   REX_LAUNCH=(--interactive -- bash -c '"$@"; exec "${SHELL:-/bin/bash}" -il' agent-mux "$@")
+}
+
+# Like rex_launch, but CMD starts only once the launcher creates GATE/ok (the tab was
+# recorded for its worktree). GATE/no, or no answer within 30s, leaves just a shell, so
+# a tab whose record was refused never runs an agent outside cleanup's checks.
+rex_launch_gated() {
+  local gate="$1"; shift
+  REX_LAUNCH=(--interactive -- bash -c '
+g=$1; shift; go=
+for _ in $(seq 1 300); do
+  if [ -e "$g/ok" ]; then go=1; break; fi
+  [ -e "$g/no" ] && break
+  sleep 0.1
+done
+rm -rf "$g"
+if [ -n "$go" ]; then "$@"
+else echo "agent-mux: not started: this tab was not recorded for its worktree (see the launcher output)" >&2; fi
+exec "${SHELL:-/bin/bash}" -il' agent-mux "$gate" "$@")
 }
 
 rex_screen() { rexb "$1" capture --unwrap --trim 2>/dev/null; }
@@ -318,7 +338,14 @@ case "$sub" in
     if [[ -n "$wt" ]]; then
       git -C "$wt" symbolic-ref --short -q HEAD >/dev/null || die "$sub: not a worktree on a branch: $wt"
     fi
-    rex_launch "$@"
+    gate=""
+    if [[ -n "$wt" ]]; then
+      gate="$(mktemp -d)" || die "$sub: couldn't create the launch gate"
+      trap '[[ -e "$gate/ok" || -e "$gate/no" ]] || touch "$gate/no" 2>/dev/null' EXIT
+      rex_launch_gated "$gate" "$@"
+    else
+      rex_launch "$@"
+    fi
     if [[ "$sub" = new-tab ]]; then
       sid="$(rex session inspect "$session" --json | jq -er '.session_id')" ||
         die "new-tab: no such Rex session: $session"
@@ -339,10 +366,12 @@ case "$sub" in
     fi
     recorded=false
     if [[ -n "$wt" ]]; then
-      if bash "$0" register-session "$sid" "$wt" --window "$win"; then recorded=true
+      # Claim the worktree for this tab, then let its command start (see rex_launch_gated).
+      if bash "$0" register-session "$sid" "$wt" --window "$win" --pane "$pane"; then
+        recorded=true; touch "$gate/ok"
       else
-        printf -v fix '%q ' bash "$0" register-session "$sid" "$wt" --window "$win"
-        echo "agent-mux: tab $win opened but isn't recorded; once fixed, record it with: ${fix% }" >&2
+        touch "$gate/no"
+        die "$sub: tab $win opened, but recording it for $wt was refused (above), so its agent was not started. Fix that, then close the tab and relaunch."
       fi
     fi
     jq -n --arg ws "$sid" --arg win "$win" --arg pane "$pane" --argjson rec "$recorded" \
@@ -549,7 +578,11 @@ case "$sub" in
       [[ "$id" == session:* ]] || die "register-session: SESSION must be a session id: $id"
       [[ "${3:-}" = --window && -n "${4:-}" ]] ||
         die "register-session: --window WINDOW required (Rex tasks are recorded by tab)"
-      win="$4"
+      win="$4" pane_arg=""
+      if [[ "${5:-}" = --pane ]]; then
+        pane_arg="${6:?register-session: --pane needs a block id}"
+        [[ "$pane_arg" == block:* ]] || die "register-session: not a block id: $pane_arg"
+      fi
     fi
     [[ "$win" == window:* ]] ||
       die "$sub: Rex tasks are recorded by tab (window:… id), not by session: $win"
@@ -599,14 +632,27 @@ case "$sub" in
               die "$wt is recorded for branch $old_branch in tab $ow, not $branch"
             [[ "$(jq -r '.closing // false' "$f")" != true ]] ||
               die "$wt is being closed (tab $ow); finish that close-workspace first"
+            # Its agent pane is the direct evidence: one lookup that works in any
+            # session and survives tab moves. Only "not found" means gone.
+            op="$(jq -r '.pane_id // ""' "$f")"
+            if [[ -n "$op" ]]; then
+              prc=0; pout="$(rex block inspect -s "$op" "$op" --json 2>&1)" || prc=$?
+              [[ $prc != 0 ]] ||
+                die "$wt is recorded for tab $ow, whose agent pane $op is still open; close it first (start-task-agent --resume --close-old-tab)"
+              [[ $prc = 3 ]] && grep -q "not found" <<<"$pout" ||
+                die "can't tell whether tab $ow's pane $op is still open; nothing changed"
+            fi
+            # The tab itself may still be open with other panes. (A tab moved mid-scan
+            # can look gone here; records with a pane are protected by the check above.)
             [[ -n "${all_tabs+x}" ]] || all_tabs="$(rex_all_windows)" ||
               die "can't list Rex tabs to check whether $ow is still open; nothing changed"
             ! cut -f2 <<<"$all_tabs" | grep -qxF -- "$ow" ||
               die "$wt is recorded for tab $ow, which is still open; close it first (start-task-agent --resume --close-old-tab)"
             replaced+=("$f")
           done
-          new="$(jq -nc --arg s "$id" --arg win "$win" --arg w "$wt" --arg b "$branch" \
-                 '{session_id:$s, window_id:$win, worktree:$w, branch:$b, created_at:(now | todate)}')"
+          new="$(jq -nc --arg s "$id" --arg win "$win" --arg pane "$pane_arg" --arg w "$wt" --arg b "$branch" \
+                 '{session_id:$s, window_id:$win} + (if $pane == "" then {} else {pane_id:$pane} end)
+                  + {worktree:$w, branch:$b, created_at:(now | todate)}')"
         fi
         # Publish the new record before dropping the one it replaces, so a failure
         # never leaves the worktree unrecorded.
@@ -634,6 +680,6 @@ case "$sub" in
         rex window close -s "$wsid" "$1" >/dev/null ;;
     esac ;;
 
-  ""|-h|--help) sed -n '2,56p' "$0" ;;
+  ""|-h|--help) sed -n '2,58p' "$0" ;;
   *) die "unknown command: $sub" ;;
 esac

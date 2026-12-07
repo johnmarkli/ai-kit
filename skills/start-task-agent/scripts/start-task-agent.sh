@@ -105,6 +105,9 @@ if [ -n "$RESUME" ] && prev="$(bash "$MUX" session-record --worktree "$WT_PATH" 
   # The task's previous tab: while it's open its agent may still use the worktree, so
   # don't start a second one next to it. Default session: where that tab is (or was).
   old="$(jq -r '.window_id' <<<"$prev")" rc=0
+  # A close-workspace is under way for this task: don't race it.
+  [ "$(jq -r '.closing // false' <<<"$prev")" != true ] ||
+    die "the task's tab $old is being closed by close-workspace; finish that first (re-run it). Nothing changed"
   old_session="$(bash "$MUX" tab-session "$old" 2>/dev/null)" || rc=$?
   case $rc in
     0) [ "$old" != "$(bash "$MUX" tab 2>/dev/null || true)" ] ||
@@ -218,15 +221,13 @@ else
   fi
   session_json="$(bash "$MUX" "${launch[@]}" --label "$LABEL" --cwd "$wt_path" --worktree "$wt_path" \
     ${FOCUS/--no-focus/} -- run-agent --agent "$AGENT" --profile "$PROFILE" -- "$INITIAL")" ||
-    die "Rex launch failed; kept worktree $wt_path on branch $BRANCH. Check '$check' for a
-tab named \"$LABEL\" first; if there is none, relaunch the agent with: $REX_RECOVER"
+    die "Rex launch failed (see above); kept worktree $wt_path on branch $BRANCH. Check '$check'
+for a tab named \"$LABEL\": if one opened, its agent didn't start (it holds just a shell); close
+it once the cause is fixed. Then relaunch the agent with: $REX_RECOVER"
   pane_id="$(jq -r '.pane_id' <<<"$session_json")"
   ws_id="$(jq -r '.workspace_id' <<<"$session_json")"
   window_id="$(jq -r '.window_id // empty' <<<"$session_json")"
   recorded="$(jq -r '.recorded' <<<"$session_json")"
-  # The tab is running, so don't relaunch: it only needs recording (mux printed how).
-  [ "$recorded" = true ] ||
-    echo "start-task-agent: agent started in tab $window_id, but the tab isn't recorded; close-workspace will refuse it until it is (see the register-session command above)" >&2
 fi
 
 jq -n --arg backend "$BACKEND" --arg ws "$ws_id" --arg win "${window_id:-}" --arg rec "${recorded:-}" --arg label "$LABEL" --arg pane "$pane_id" --arg path "$wt_path" --arg branch "$BRANCH" \

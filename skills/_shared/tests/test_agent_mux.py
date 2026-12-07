@@ -40,6 +40,10 @@ if name == 'rex':
         print(json.dumps({'endpoint': os.environ.get('REX_ENDPOINT', 'unix:///tmp/rex.sock'),
                           'host_id': 'host:local'}))
     elif args[:2] == ['block', 'inspect']:
+        if args[2] in os.environ.get('GONE_BLOCKS', '').split(','):
+            sys.stderr.write(f'Error: block target "{args[2]}" not found\n'); sys.exit(3)
+        if os.environ.get('BLOCK_INSPECT_FAIL'):
+            sys.stderr.write('Error: server unavailable\n'); sys.exit(1)
         print(json.dumps({'block': {'host_id': os.environ.get('BLOCK_HOST', 'host:local'),
                                     'window_id': 'window:mine'}}))
     elif args[:2] == ['do', 'com.superlogical.terminal.title']:
@@ -405,10 +409,10 @@ class AgentMuxTests(unittest.TestCase):
     def test_rex_launch_with_worktree_records_the_tab(self):
         # Every task launch is recorded, whoever opens the tab.
         self.env["XDG_STATE_HOME"] = str(self.root / "state")
-        wt = self.git_worktree()
         for sub, extra, sid, win in (("new-tab", ["--session", "x"], "session:shared", "window:w1"),
                                      ("new-session", [], "session:s1", "window:n1")):
             with self.subTest(sub=sub):
+                wt = self.git_worktree(sub)
                 r = self.mux(sub, *extra, "--label", "L", "--cwd", str(wt),
                              "--worktree", str(wt), "--", "true")
                 self.assertEqual(r.returncode, 0, r.stderr)
@@ -416,6 +420,7 @@ class AgentMuxTests(unittest.TestCase):
                 rec = json.loads(self.mux("session-record", win).stdout)
                 self.assertEqual((rec["session_id"], rec["window_id"], rec["worktree"]),
                                  (sid, win, os.path.realpath(wt)))
+                self.assertIn("pane_id", rec)
 
     def test_rex_new_session_names_its_first_tab(self):
         self.mux("new-session", "--label", "GET-1 demo", "--", "true")
@@ -423,18 +428,36 @@ class AgentMuxTests(unittest.TestCase):
         self.assertEqual(new[new.index("--window") + 1], "GET-1 demo")
         self.assertLess(new.index("--window"), new.index("--"))
 
-    def test_rex_launch_reports_a_tab_it_couldnt_record(self):
-        # C3: the tab is running; say so and how to record it, don't fail the launch.
-        state = self.root / "state"
-        (state / "ai-kit/rex-sessions").mkdir(parents=True)
-        (state / "ai-kit/rex-sessions").chmod(0o755)  # not private: registration refuses
-        wt = self.git_worktree()
+    def launched_argv(self):
+        new = next(c for c in self.calls() if c[:3] == ["rex", "window", "new"])
+        return new[new.index("--") + 1:]
+
+    def test_rex_task_command_starts_only_after_the_tab_is_recorded(self):
+        # C1: the gate opens only once registration succeeded.
+        self.env["XDG_STATE_HOME"] = str(self.root / "state")
+        wt, marker = self.git_worktree(), self.root / "ran"
         r = self.mux("new-tab", "--session", "x", "--label", "L", "--worktree", str(wt),
-                     "--", "true", env={"XDG_STATE_HOME": str(state)})
+                     "--", "touch", str(marker))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse(json.loads(r.stdout)["recorded"])
-        self.assertIn("window:w1 opened but isn't recorded", r.stderr)
-        self.assertIn("register-session session:shared", r.stderr)
+        subprocess.run(self.launched_argv(), env={**self.env, "SHELL": "/usr/bin/true"},
+                       check=True, capture_output=True)
+        self.assertTrue(marker.exists())
+
+    def test_rex_refused_record_means_the_command_never_runs(self):
+        # C1: a second tab on a worktree whose recorded tab (and pane) is still open.
+        self.env["XDG_STATE_HOME"] = str(self.root / "state")
+        wt, marker = self.git_worktree(), self.root / "ran"
+        self.mux("register-session", "session:s1", str(wt), "--window", "window:old",
+                 "--pane", "block:old")
+        r = self.mux("new-tab", "--session", "x", "--label", "L", "--worktree", str(wt),
+                     "--", "touch", str(marker))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("agent was not started", r.stderr)
+        run = subprocess.run(self.launched_argv(), env={**self.env, "SHELL": "/usr/bin/true"},
+                             capture_output=True, text=True)
+        self.assertFalse(marker.exists())
+        self.assertIn("not started", run.stderr)
+        self.assertEqual(self.mux("session-record", "window:old").returncode, 0)
 
     def test_rex_launch_refuses_a_bad_worktree_before_opening_a_tab(self):
         r = self.mux("new-tab", "--session", "x", "--label", "L",
@@ -558,6 +581,27 @@ class AgentMuxTests(unittest.TestCase):
         self.assertEqual(json.loads(self.mux("session-record", "window:new").stdout)["session_id"],
                          "session:s2")
         self.assertEqual(self.mux("session-record", "window:b").returncode, 0)  # untouched
+
+    def test_rex_takeover_needs_the_old_agent_pane_gone(self):
+        # C6: the pane lookup is one call that survives tab moves, unlike the tab scan.
+        self.env["XDG_STATE_HOME"] = str(self.root / "state")
+        wt = self.git_worktree()
+        self.mux("register-session", "session:s1", str(wt), "--window", "window:old",
+                 "--pane", "block:old")
+        # The tab is missing from every listing (e.g. moved mid-scan), but its pane lives.
+        r = self.mux("register-session", "session:s1", str(wt), "--window", "window:new")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("agent pane block:old is still open", r.stderr)
+        # Any lookup error other than "not found" means "can't tell".
+        r = self.mux("register-session", "session:s1", str(wt), "--window", "window:new",
+                     env={"BLOCK_INSPECT_FAIL": "1"})
+        self.assertIn("can't tell whether tab window:old", r.stderr)
+        self.assertEqual(self.mux("session-record", "window:old").returncode, 0)
+        # Pane gone and tab absent: the new tab takes over.
+        r = self.mux("register-session", "session:s1", str(wt), "--window", "window:new",
+                     env={"GONE_BLOCKS": "block:old"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotEqual(self.mux("session-record", "window:old").returncode, 0)
 
     def test_rex_record_never_moves_away_from_an_open_tab(self):
         # C1: the old tab's agent may still use the worktree; only a gone tab is replaced.

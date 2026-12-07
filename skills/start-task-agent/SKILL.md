@@ -137,9 +137,9 @@ sleep 10; bash "$MUX" read <pane_id> --lines 40
 - **Rex launch failed:** the script keeps the worktree and prints a `--resume` command.
   Check `rex window ls -s <session>` (or `rex ls`) for the tab first; don't recreate the
   worktree or delete it.
-- **Tab running but not recorded** (`"recorded": false`, exit 0): don't relaunch. Tell
-  the user why recording failed (stderr) and, once fixed, run the `register-session`
-  command it printed.
+  The agent only starts once its tab is recorded, so if recording was refused (stderr
+  says why, e.g. another open tab already owns the worktree) the tab holds just a shell:
+  tell the user, fix the cause, close that tab, then relaunch.
 
 ## 5. Report
 Briefly give the user:

@@ -47,6 +47,10 @@ elif a[:1] == ["do"] and "com.superlogical.terminal.title" in a:
 elif a[:1] == ["whoami"]:
     print(json.dumps({"endpoint": "unix:///tmp/rex.sock", "host_id": "h"}))
 elif a[:2] == ["block", "inspect"]:
+    target = a[-2] if a[-1] == "--json" else a[-1]
+    if target in os.environ.get("GONE_BLOCKS", "").split(",") or (
+            target == "block:w1" and os.path.exists(os.environ["REX_LOG"] + ".closed")):
+        sys.stderr.write(f'Error: block target "{target}" not found\n'); sys.exit(3)
     print(json.dumps({"block": {"host_id": "h", "window_id": "window:self"}}))
 """
 
@@ -128,17 +132,31 @@ class StartTaskAgentRexTests(unittest.TestCase):
         self.assertEqual(tab[2:5], ["GET-1 demo", "-s", "session:shared"])
         self.assertEqual(self.record("window:w1")["session_id"], "session:shared")
 
-    def test_unrecorded_tab_is_reported_not_relaunched(self):
-        # C3: the tab is running but couldn't be recorded: say so, with the fix.
+    def test_refused_record_fails_the_launch_without_starting_the_agent(self):
+        # C1/C3: the tab opened but couldn't be recorded, so its agent never started.
         self.env["REX_OK"] = "1"
         (self.state / "ai-kit/rex-sessions").mkdir(parents=True)
         (self.state / "ai-kit/rex-sessions").chmod(0o755)  # not private: registration refuses
         result = self.run_script()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(json.loads(result.stdout)["recorded"])
-        self.assertIn("isn't recorded", result.stderr)
-        self.assertIn("register-session session:t1", result.stderr)
-        self.assertNotIn("--resume", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("agent was not started", result.stderr)
+        self.assertIn("its agent didn't start", result.stderr)
+        self.assertIn("--resume", result.stderr)
+        self.assertTrue((self.wt / ".git").exists())
+
+    def test_resume_refuses_while_a_close_is_in_progress(self):
+        # C7: never close or replace a tab close-workspace is still closing.
+        self.env["REX_OK"] = "1"
+        self.run_script("--session", "session:shared")
+        rec = self.state / "ai-kit/rex-sessions/window_w1.json"
+        rec.write_text(json.dumps({**json.loads(rec.read_text()), "closing": True}))
+        Path(self.env["REX_LOG"]).unlink()
+        result = self.run_script("--resume", str(self.wt), "--close-old-tab", new=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("is being closed", result.stderr)
+        calls = self.rex_calls() if Path(self.env["REX_LOG"]).exists() else []
+        self.assertFalse(any(c[:2] in (["window", "close"], ["window", "new"]) or c[:1] == ["new"]
+                             for c in calls))
 
     def test_unknown_session_is_refused(self):
         self.env["REX_OK"] = "1"
@@ -191,6 +209,7 @@ class StartTaskAgentRexTests(unittest.TestCase):
         self.assertEqual(self.record("window:w1")["session_id"], "session:shared")
         # The agent crashed and its tab was closed; the session it was in still exists.
         self.env["REX_WINDOWS"] = json.dumps({"session:shared": [], "session:other": []})
+        self.env["GONE_BLOCKS"] = "block:w1"
         Path(self.env["REX_LOG"]).unlink()
         self.env["REX_NEW_WINDOW"] = "window:w2"
         result = self.run_script("--resume", str(self.wt), new=False)
