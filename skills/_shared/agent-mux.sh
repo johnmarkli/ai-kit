@@ -36,7 +36,8 @@
 #   agent-mux.sh register-session SESSION WORKTREE [--window W] |
 #                register-session ID --closing | session-record ID | unregister-session ID |
 #                tab-records SESSION            # Rex only: session (or tab) -> worktree+branch
-#                                               # records; ID is a session or window id
+#                                               # records; ID is a session or window id.
+#                                               # Tab records are only removed explicitly.
 #
 # WORKSPACE for panes / close-workspace may be a Rex window id: the task then lives in
 # one tab of a shared session, and only that tab is inspected or closed.
@@ -565,25 +566,19 @@ case "$sub" in
               die "$key is already recorded for branch $old_branch, not $branch"
             exit 0   # same binding: keep the record as is (including a closing mark)
           fi
-          # Drop records of sessions (or tabs) that no longer exist, but only with a
-          # complete list (an unreachable server must not look like "all gone"). A tab
-          # is identified by its window id alone: it may have moved to another session.
-          live="$(rex ls --json 2>/dev/null | jq -er '[.sessions[].session_id] | join("\n")')" || live=""
-          all="" all_ok=unknown
-          for f in "$reg_dir"/*.json; do
-            [[ -f "$f" && ! -L "$f" ]] || continue
-            other="$(jq -r '.session_id // ""' "$f" 2>/dev/null)"
-            ow="$(jq -r '.window_id // ""' "$f" 2>/dev/null)"
-            if [[ -n "$ow" ]]; then
-              if [[ $all_ok = unknown ]]; then
-                if all="$(rex_all_windows)"; then all_ok=yes; else all_ok=no; fi
-              fi
-              [[ $all_ok = yes ]] || continue
-              cut -f2 <<<"$all" | grep -qxF -- "$ow" || rm -f "$f"
-            elif [[ -n "$other" && -n "$live" ]]; then
-              grep -qxF -- "$other" <<<"$live" || rm -f "$f"
-            fi
-          done
+          # Drop records of sessions that no longer exist, but only with a complete
+          # session list (an unreachable server must not look like "all gone").
+          # Tab records are never pruned here: Rex can't list every tab atomically, and
+          # a tab moved mid-scan would look gone. close-workspace removes them; leftovers
+          # from tabs closed by hand are harmless (unregister-session window:… to tidy).
+          if live="$(rex ls --json 2>/dev/null | jq -er '[.sessions[].session_id] | join("\n")')"; then
+            for f in "$reg_dir"/*.json; do
+              [[ -f "$f" && ! -L "$f" ]] || continue
+              [[ -z "$(jq -r '.window_id // ""' "$f" 2>/dev/null)" ]] || continue
+              other="$(jq -r '.session_id // ""' "$f" 2>/dev/null)"
+              [[ -z "$other" ]] || grep -qxF -- "$other" <<<"$live" || rm -f "$f"
+            done
+          fi
           new="$(jq -nc --arg s "$sid" --arg win "$win" --arg w "$wt" --arg b "$branch" \
                  '{session_id:$s} + (if $win == "" then {} else {window_id:$win} end)
                   + {worktree:$w, branch:$b, created_at:(now | todate)}')"
@@ -623,6 +618,6 @@ case "$sub" in
         fi ;;
     esac ;;
 
-  ""|-h|--help) sed -n '2,60p' "$0" ;;
+  ""|-h|--help) sed -n '2,61p' "$0" ;;
   *) die "unknown command: $sub" ;;
 esac

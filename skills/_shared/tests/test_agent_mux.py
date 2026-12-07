@@ -541,12 +541,6 @@ class AgentMuxTests(unittest.TestCase):
         self.assertEqual(sorted(t["window_id"] for t in tabs), ["window:w1", "window:w2"])
         self.assertEqual(self.mux("register-session", "window:w1", "--closing").returncode, 0)
         self.assertTrue(json.loads(self.mux("session-record", "window:w1").stdout)["closing"])
-        # A tab closed by hand loses its record on the next registration.
-        self.env["REX_WINDOWS"] = json.dumps({"session:shared": ["window:w1", "window:w3"]})
-        self.mux("register-session", "session:shared", str(self.git_worktree("c")),
-                 "--window", "window:w3")
-        self.assertNotEqual(self.mux("session-record", "window:w2").returncode, 0)
-        self.assertEqual(self.mux("session-record", "window:w1").returncode, 0)
 
     def test_rex_moved_tab_keeps_its_record_and_counts_in_its_new_session(self):
         self.env["XDG_STATE_HOME"] = str(self.root / "state")
@@ -567,20 +561,28 @@ class AgentMuxTests(unittest.TestCase):
         self.assertEqual(json.loads(self.mux("tab-records", "session:new").stdout)[0]["window_id"],
                          "window:w2")
 
-    def test_rex_incomplete_tab_listing_prunes_nothing(self):
+    def test_rex_tab_records_are_never_pruned_by_registration(self):
+        # Rex can't list every tab atomically; a tab moved mid-scan would look gone.
         self.env["XDG_STATE_HOME"] = str(self.root / "state")
         self.env.update(REX_SESSIONS="session:a",
                         REX_WINDOWS=json.dumps({"session:a": ["window:w1"]}))
         self.mux("register-session", "session:a", str(self.git_worktree("a")),
                  "--window", "window:w1")
-        # session:b's tabs can't be listed: w1 may have moved there, so keep its record.
+        # window:w1 is in no listed session (closed by hand, mid-move, or unlistable),
+        # and its recorded session has ended.
         self.env.update(REX_SESSIONS="session:b,session:c",
                         REX_WINDOWS=json.dumps({"session:c": ["window:w2"]}))
-        self.mux("register-session", "session:c", str(self.git_worktree("b", "me/b")),
-                 "--window", "window:w2")
+        r = self.mux("register-session", "session:c", str(self.git_worktree("b", "me/b")),
+                     "--window", "window:w2")
+        self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.mux("session-record", "window:w1").returncode, 0)
-        # ...and tab-records fails closed when its session can't be listed.
+        # tab-records counts only live tabs, and fails closed when a session can't be listed.
+        self.assertEqual(json.loads(self.mux("tab-records", "session:c").stdout)[0]["window_id"],
+                         "window:w2")
         self.assertNotEqual(self.mux("tab-records", "session:b").returncode, 0)
+        # Explicit cleanup still works.
+        self.mux("unregister-session", "window:w1")
+        self.assertNotEqual(self.mux("session-record", "window:w1").returncode, 0)
 
     def test_rex_session_record_refuses_rebinding(self):
         self.env["XDG_STATE_HOME"] = str(self.root / "state")

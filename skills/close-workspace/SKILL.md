@@ -30,6 +30,8 @@ file. Your job is the judgment checks the script can't see, and the report.
   from inside that tab without `--workspace`, the script picks it by default.
   Only that tab's panes are checked and only the tab is closed (`rex window close`);
   the shared session stays. Ending a session that still holds task tabs is blocked.
+  A tab closed by hand leaves its record behind (harmless); remove it with
+  `bash "$MUX" unregister-session window:…` if the user wants it tidied.
 - **Rex** can't see what a non-pi pane is running, so any other pane that isn't pi with
   an empty editor (plain shells included) blocks; the user closes those first.
 - Only linked-worktree workspaces. The script refuses the main checkout and
