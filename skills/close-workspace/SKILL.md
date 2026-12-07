@@ -16,14 +16,18 @@ file. Your job is the judgment checks the script can't see, and the report.
   `herdr` or `rex`, else say so and stop.
 - Target: the current workspace (`bash "$MUX" workspace`) unless the user names one
   (herdr: ID or label, resolve labels with `herdr workspace list`; Rex: session ID or
-  label, see `rex ls`). Several matches → ask.
+  label, see `rex ls`, or a task tab's `window:…` ID). Several matches → ask.
+  **Rex, current workspace:** omit `--workspace`; the script then picks the current
+  tab if it's a recorded task tab, else the session. Passing the session ID would skip
+  the tab. For the judgment checks, the tab is `bash "$MUX" tab`.
 - **Rex** doesn't know a session's worktree, so `start-task-agent` records it per session
   and the script only closes sessions with that record (`--worktree`, if given, must
   match it). Other sessions are refused: tell the user to close them by hand, or record
   one with `bash "$MUX" register-session <session> <worktree>` after confirming the pair.
 - **Rex tabs:** a task started in an existing session is a tab, recorded by its window
   id. Target it with `--workspace window:…` (find it with `rex window ls -s <session>`,
-  matching the tab label); run from inside that tab, the script picks it by default.
+  matching the tab label; tabs can be moved between sessions, the ID still works); run
+  from inside that tab without `--workspace`, the script picks it by default.
   Only that tab's panes are checked and only the tab is closed (`rex window close`);
   the shared session stays. Ending a session that still holds task tabs is blocked.
 - **Rex** can't see what a non-pi pane is running, so any other pane that isn't pi with

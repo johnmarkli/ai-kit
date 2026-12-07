@@ -157,16 +157,14 @@ else
   wt_path="$WT_PATH"
   # Keep the worktree on failure: the session/tab may exist even if Rex reported an error.
   if [ -n "$SESSION_ID" ]; then
-    session_json="$(bash "$MUX" new-tab --session "$SESSION_ID" --label "$LABEL" --cwd "$wt_path" ${FOCUS/--no-focus/} -- \
-      run-agent --agent "$AGENT" --profile "$PROFILE" -- "$INITIAL")" ||
-      die "Rex tab launch failed; kept worktree $wt_path on branch $BRANCH. Check 'rex window ls -s $SESSION_ID' for a
-tab named \"$LABEL\" first; if there is none, start the agent with: $REX_RECOVER"
+    launch=(new-tab --session "$SESSION_ID") kind=tab check="rex window ls -s $SESSION_ID"
   else
-    session_json="$(bash "$MUX" new-session --label "$LABEL" --cwd "$wt_path" ${FOCUS/--no-focus/} -- \
-      run-agent --agent "$AGENT" --profile "$PROFILE" -- "$INITIAL")" ||
-      die "Rex session launch failed; kept worktree $wt_path on branch $BRANCH. Check 'rex ls' for a
-session named \"$LABEL\" first; if there is none, start the agent with: $REX_RECOVER"
+    launch=(new-session) kind=session check="rex ls"
   fi
+  session_json="$(bash "$MUX" "${launch[@]}" --label "$LABEL" --cwd "$wt_path" ${FOCUS/--no-focus/} -- \
+    run-agent --agent "$AGENT" --profile "$PROFILE" -- "$INITIAL")" ||
+    die "Rex $kind launch failed; kept worktree $wt_path on branch $BRANCH. Check '$check' for a
+$kind named \"$LABEL\" first; if there is none, start the agent with: $REX_RECOVER"
   pane_id="$(jq -r '.pane_id' <<<"$session_json")"
   ws_id="$(jq -r '.workspace_id' <<<"$session_json")"
   window_id="$(jq -r '.window_id // empty' <<<"$session_json")"

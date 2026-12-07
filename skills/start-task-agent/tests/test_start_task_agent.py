@@ -47,6 +47,7 @@ class StartTaskAgentRexTests(unittest.TestCase):
             '    if a[2] == "missing": sys.exit(1)\n'
             '    print(json.dumps({"session_id": "session:shared", "label": a[2]}))\n'
             'elif a[:2] == ["window", "new"]:\n'
+            '    if os.environ.get("REX_TAB_FAIL"): sys.exit(1)\n'
             '    print(json.dumps({"window_id": "window:w1", "block_ids": ["block:w1"]}))\n')
         for name in ("run-agent", "rex"):
             (bin_dir / name).chmod(0o755)
@@ -97,6 +98,24 @@ class StartTaskAgentRexTests(unittest.TestCase):
         self.assertEqual((record["session_id"], record["window_id"], record["branch"]),
                          ("session:shared", "window:w1", "me/get-1-demo"))
         self.assertFalse((state / "ai-kit/rex-sessions/session_shared.json").exists())
+
+    def test_failed_rex_tab_launch_keeps_worktree_and_recovers_into_the_tab(self):
+        self.env.update(REX_OK="1", REX_TAB_FAIL="1",
+                        XDG_STATE_HOME=str(Path(self.temp.name) / "state"))
+        result = self.run_script("--session", "scheduling indy")
+        self.assertNotEqual(result.returncode, 0)
+        wt = self.wt_root / "demo" / "me-get-1-demo"
+        self.assertTrue((wt / ".git").exists(), "worktree must be kept for recovery")
+        self.assertIn("Rex tab launch failed", result.stderr)
+        self.assertIn("rex window ls -s session:shared", result.stderr)
+        recover = result.stderr.split("start the agent with: ", 1)[1].strip()
+        tab = next(c for c in self.rex_calls() if c[:2] == ["window", "new"])
+        Path(self.env["REX_LOG"]).unlink()
+        subprocess.run(["bash", "-c", recover], env={**self.env, "REX_TAB_FAIL": ""},
+                       check=True, capture_output=True)
+        # The recovery opens the same tab the script tried (minus --json/--focus=false).
+        self.assertEqual(self.rex_calls()[0],
+                         [a for a in tab if a not in ("--json", "--focus=false")])
 
     def test_rex_session_refuses_unknown_or_task_sessions(self):
         state = Path(self.temp.name) / "state"

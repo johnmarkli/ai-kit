@@ -30,6 +30,7 @@
 #   agent-mux.sh label PANE TEXT                # set a pane's label
 #   agent-mux.sh workspace                      # current workspace / Rex session id
 #   agent-mux.sh tab                            # Rex only: current tab (window) id
+#   agent-mux.sh tab-session WINDOW             # Rex only: session holding that tab
 #   agent-mux.sh close-workspace WORKSPACE      # close a workspace / end a Rex session,
 #                                               # or close a Rex tab (window:… id)
 #   agent-mux.sh register-session SESSION WORKTREE [--window W] |
@@ -93,8 +94,27 @@ rex_launch() {
 
 rex_screen() { rexb "$1" capture --unwrap --trim 2>/dev/null; }
 
-# Session that holds a Rex window (tab).
-rex_window_session() { rex window inspect "$1" --json | jq -er '.session_id'; }
+# "<session>\t<window>" for every Rex tab; fails unless every session's tabs were listed
+# (an unreachable server or session must not look like "tab gone").
+rex_all_windows() {
+  local sessions s
+  sessions="$(rex ls --json 2>/dev/null |
+              jq -r 'if (.sessions | type) == "array" then .sessions[].session_id
+                     else error("no session list") end')" || return 1
+  for s in $sessions; do
+    rex window ls -s "$s" --json 2>/dev/null |
+      jq -r --arg s "$s" 'if (.windows | type) == "array" then .windows[] | "\($s)\t\(.window_id)"
+                          else error("no window list") end' || return 1
+  done
+}
+
+# Session that currently holds a Rex window (tab). Rex resolves a bare window id only
+# inside the caller's session, and tabs can move (rex window move --to), so search all.
+rex_window_session() {
+  local all
+  all="$(rex_all_windows)" || return 1
+  awk -F'\t' -v w="$1" '$2 == w { print $1; found = 1; exit } END { exit !found }' <<<"$all"
+}
 
 # Is pi in the foreground? pi titles the terminal "π - …"; shells may not reset the
 # title when pi exits, so the title's owner (Rex reports the process-group leader)
@@ -453,6 +473,10 @@ case "$sub" in
     [[ "$BACKEND" = rex ]] || die "tab: Rex only"
     rex block inspect -s "$REX_BLOCK" "$REX_BLOCK" --json | jq -er '.block.window_id' ;;
 
+  tab-session)
+    [[ "$BACKEND" = rex ]] || die "tab-session: Rex only"
+    rex_window_session "${1:?tab-session: WINDOW required}" || die "no such Rex window: $1" ;;
+
   panes)
     # All panes in a workspace (default: this one), including this pane, as JSON:
     # [{pane_id, label, cwd, agent, agent_status}]. Rex reports no cwd (null) and no
@@ -542,20 +566,24 @@ case "$sub" in
             exit 0   # same binding: keep the record as is (including a closing mark)
           fi
           # Drop records of sessions (or tabs) that no longer exist, but only with a
-          # complete list (an unreachable server must not look like "all gone").
-          if live="$(rex ls --json 2>/dev/null | jq -er '[.sessions[].session_id] | join("\n")')"; then
-            for f in "$reg_dir"/*.json; do
-              [[ -f "$f" && ! -L "$f" ]] || continue
-              other="$(jq -r '.session_id // ""' "$f" 2>/dev/null)"
-              [[ -n "$other" ]] || continue
-              if ! grep -qxF -- "$other" <<<"$live"; then rm -f "$f"; continue; fi
-              ow="$(jq -r '.window_id // ""' "$f" 2>/dev/null)"
-              [[ -n "$ow" ]] || continue
-              wins="$(rex window ls -s "$other" --json 2>/dev/null |
-                      jq -er '[.windows[].window_id] | join("\n")')" || continue
-              grep -qxF -- "$ow" <<<"$wins" || rm -f "$f"
-            done
-          fi
+          # complete list (an unreachable server must not look like "all gone"). A tab
+          # is identified by its window id alone: it may have moved to another session.
+          live="$(rex ls --json 2>/dev/null | jq -er '[.sessions[].session_id] | join("\n")')" || live=""
+          all="" all_ok=unknown
+          for f in "$reg_dir"/*.json; do
+            [[ -f "$f" && ! -L "$f" ]] || continue
+            other="$(jq -r '.session_id // ""' "$f" 2>/dev/null)"
+            ow="$(jq -r '.window_id // ""' "$f" 2>/dev/null)"
+            if [[ -n "$ow" ]]; then
+              if [[ $all_ok = unknown ]]; then
+                if all="$(rex_all_windows)"; then all_ok=yes; else all_ok=no; fi
+              fi
+              [[ $all_ok = yes ]] || continue
+              cut -f2 <<<"$all" | grep -qxF -- "$ow" || rm -f "$f"
+            elif [[ -n "$other" && -n "$live" ]]; then
+              grep -qxF -- "$other" <<<"$live" || rm -f "$f"
+            fi
+          done
           new="$(jq -nc --arg s "$sid" --arg win "$win" --arg w "$wt" --arg b "$branch" \
                  '{session_id:$s} + (if $win == "" then {} else {window_id:$win} end)
                   + {worktree:$w, branch:$b, created_at:(now | todate)}')"
@@ -570,10 +598,15 @@ case "$sub" in
           die "no recorded worktree for $sid" ;;
       unregister-session) rm -f "$reg" ;;
       tab-records)
-        # Records of task tabs inside SESSION (as a JSON array).
+        # Records of task tabs currently inside SESSION (as a JSON array), by its live
+        # tab list rather than the recorded session: tabs can be moved between sessions.
+        wins="$(rex window ls -s "$sid" --json | jq -er '[.windows[].window_id] | join("\n")')" ||
+          die "tab-records: couldn't list tabs of $sid"
         for f in "$reg_dir"/window_*.json; do
           [[ -f "$f" && ! -L "$f" ]] || continue
-          jq -c --arg s "$sid" 'select(.session_id == $s and (.window_id // "") != "")' "$f" 2>/dev/null || true
+          ow="$(jq -r '.window_id // ""' "$f" 2>/dev/null)"
+          [[ -n "$ow" ]] && grep -qxF -- "$ow" <<<"$wins" || continue
+          jq -c '.' "$f"
         done | jq -sc '.' ;;
     esac ;;
 
@@ -590,6 +623,6 @@ case "$sub" in
         fi ;;
     esac ;;
 
-  ""|-h|--help) sed -n '2,59p' "$0" ;;
+  ""|-h|--help) sed -n '2,60p' "$0" ;;
   *) die "unknown command: $sub" ;;
 esac

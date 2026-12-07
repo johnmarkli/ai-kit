@@ -119,7 +119,9 @@ else
   case "$WS" in
     window:*)
       KIND=tab CLOSE_ACTION="rex window close $WS"
-      ws_json="$(rex window inspect "$WS" --json)" || die "rex window inspect $WS failed"
+      # Rex resolves a bare window id only within the caller's session.
+      tab_session="$(bash "$MUX" tab-session "$WS")" || die "no Rex tab $WS in any session"
+      ws_json="$(rex window inspect -s "$tab_session" "$WS" --json)" || die "rex window inspect $WS failed"
       MY_WS="$(bash "$MUX" tab 2>/dev/null || true)" ;;
     *)
       KIND=session

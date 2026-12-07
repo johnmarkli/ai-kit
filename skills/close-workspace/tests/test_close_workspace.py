@@ -61,7 +61,15 @@ FAKE += r"""elif name == 'rex':
         sid = cfg.get('rex_my_session', 'session:mine') if target.startswith('block:') else target
         print(json.dumps({'session_id': sid, 'label': 'TST-1 thing'}))
     elif a[:2] == ['window', 'inspect']:
-        print(json.dumps({'window_id': a[2], 'session_id': 'session:s9', 'label': 'TST-2 tab'}))
+        if '-s' not in argv:  # real Rex resolves a bare window id only in the caller's session
+            sys.exit(2)
+        print(json.dumps({'window_id': a[2], 'session_id': argv[argv.index('-s') + 1],
+                          'label': 'TST-2 tab'}))
+    elif a[:1] == ['ls']:
+        print(json.dumps({'sessions': [{'session_id': s} for s in cfg.get('rex_windows', {})]}))
+    elif a[:2] == ['window', 'ls']:
+        wins = cfg.get('rex_windows', {}).get(argv[argv.index('-s') + 1], [])
+        print(json.dumps({'windows': [{'window_id': w} for w in wins]}))
     elif a[:2] == ['block', 'inspect']:
         print(json.dumps({'block': {'window_id': cfg.get('rex_my_window', 'window:elsewhere')}}))
     elif a[:2] == ['block', 'ls']:
@@ -435,6 +443,8 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.cfg["rex_blocks"] = {"block:self": "working", "block:other": "working",
                                   "block:agent": "idle"}
         self.cfg["rex_tab_blocks"] = {"block:agent": "idle"}
+        # The caller sits in session:mine; the tab is in session:s9.
+        self.cfg["rex_windows"] = {"session:mine": ["window:m1"], "session:s9": ["window:t1"]}
 
     def test_rex_tab_closes_only_its_tab(self):
         self.use_rex_tab()
@@ -449,6 +459,7 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.assertFalse(self.wt.exists())
         rex_calls = [c for c in self.calls() if c[0] == "rex"]
         self.assertEqual(rex_calls[-1], ["rex", "window", "close", "-s", "session:s9", "window:t1"])
+        self.assertIn(["rex", "window", "inspect", "-s", "session:s9", "window:t1", "--json"], rex_calls)
         self.assertFalse(any(c[:2] == ["rex", "kill"] for c in rex_calls))
         self.assertFalse(self.tab_record.exists())
 
@@ -481,9 +492,24 @@ class CloseWorkspaceTests(unittest.TestCase):
         (self.record.parent / "window_t2.json").write_text(json.dumps(
             {"session_id": "session:s9", "window_id": "window:t2",
              "worktree": "/elsewhere", "branch": "me/other"}))
+        self.cfg["rex_windows"] = {"session:s9": ["window:own", "window:t2"]}
         r, out = self.run_rex("--execute")
         self.assertEqual(r.returncode, 3, r.stderr)
         self.assertIn("task tab window:t2", " ".join(out["blockers"]))
+        self.assert_rex_untouched()
+
+    def test_rex_session_with_a_task_tab_moved_in_is_not_ended(self):
+        # The tab was recorded in session:shared, then moved into session:s9.
+        self.use_rex()
+        self.cfg["rex_blocks"] = {"block:self": "working"}
+        (self.record.parent / "window_t3.json").write_text(json.dumps(
+            {"session_id": "session:shared", "window_id": "window:t3",
+             "worktree": "/elsewhere", "branch": "me/other"}))
+        self.cfg["rex_windows"] = {"session:s9": ["window:own", "window:t3"],
+                                   "session:shared": []}
+        r, out = self.run_rex("--execute")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("task tab window:t3", " ".join(out["blockers"]))
         self.assert_rex_untouched()
 
     def assert_rex_untouched(self):
