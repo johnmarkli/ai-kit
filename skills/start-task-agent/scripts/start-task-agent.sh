@@ -5,9 +5,11 @@
 # Usage:
 #   start-task-agent.sh --repo <dir> --branch <name> --prompt-file <file> \
 #       [--profile <name>] [--agent <pi|claude|omp>] [--label <text>] \
-#       [--remote <name>] [--base <ref>] [--focus] [--dry-run]
+#       [--remote <name>] [--base <ref>] [--session <rex id|label>] [--focus] [--dry-run]
 #
-# --label is the herdr workspace / Rex session name. Default: derived from the branch as
+# --label is the herdr workspace / Rex session name (or Rex tab name with --session).
+# --session (Rex only) opens the agent as a new tab in that existing session instead of
+# creating a session; close-workspace then closes just that tab. Default: derived from the branch as
 # "<TICKET-ID> <short desc>", e.g. johnli/get-4050-fix-appt-dedupe -> "GET-4050 fix appt dedupe".
 #
 # Prints a JSON summary (workspace, pane, worktree path, branch) on success.
@@ -40,7 +42,7 @@ label_from_branch() {
 }
 
 REPO="" BRANCH="" PROMPT_FILE="" PROFILE="default" AGENT="pi" LABEL=""
-REMOTE="" BASE="" FOCUS="--no-focus" DRY_RUN=0
+REMOTE="" BASE="" FOCUS="--no-focus" DRY_RUN=0 SESSION="" SESSION_ID=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -52,9 +54,10 @@ while [ $# -gt 0 ]; do
     --label) LABEL="$2"; shift 2 ;;
     --remote) REMOTE="$2"; shift 2 ;;
     --base) BASE="$2"; shift 2 ;;
+    --session) SESSION="$2"; shift 2 ;;
     --focus) FOCUS="--focus"; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
-    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
     *) die "unknown arg: $1" ;;
   esac
 done
@@ -70,6 +73,15 @@ PROMPT_FILE="$(cd "$(dirname "$PROMPT_FILE")" && pwd)/$(basename "$PROMPT_FILE")
 [ -s "$PROMPT_FILE" ] || die "prompt file missing or empty: $PROMPT_FILE"
 profiles="$(run-agent --list-profiles)"
 grep -qx "$PROFILE" <<<"$profiles" || die "unknown run-agent profile: $PROFILE"
+if [ -n "$SESSION" ]; then
+  [ "$BACKEND" = rex ] || die "--session is Rex only (herdr always gets a new workspace)"
+  SESSION_ID="$(rex session inspect "$SESSION" --json 2>/dev/null | jq -er '.session_id')" ||
+    die "no such Rex session: $SESSION"
+  # A task session from an earlier run is closed (rex kill) with its own worktree; a tab
+  # in it would go down with it.
+  ! bash "$MUX" session-record "$SESSION_ID" >/dev/null 2>&1 ||
+    die "Rex session $SESSION is another task's session (started by start-task-agent); pick a shared one or omit --session"
+fi
 
 # Remote: explicit > `fork` (upstream in fork-based setups) > `origin`.
 if [ -z "$REMOTE" ]; then
@@ -96,7 +108,7 @@ printf -v AGENT_CMD 'run-agent --agent %q --profile %q -- %q' "$AGENT" "$PROFILE
 if [ "$BACKEND" = rex ]; then
   # Rex: start the agent in an existing checkout without recreating it, launched the
   # same way as new-session (interactive env, shell afterwards).
-  REX_RECOVER="$(bash "$MUX" launch-command --label "$LABEL" --cwd "$WT_PATH" -- \
+  REX_RECOVER="$(bash "$MUX" launch-command ${SESSION_ID:+--session "$SESSION_ID"} --label "$LABEL" --cwd "$WT_PATH" -- \
     run-agent --agent "$AGENT" --profile "$PROFILE" -- "$INITIAL")"
 fi
 
@@ -116,7 +128,11 @@ if [ "$DRY_RUN" = 1 ]; then
     echo "create:  herdr worktree create --cwd $REPO --branch $BRANCH --base $BASE --label \"$LABEL\" $FOCUS"
   else
     echo "create:  git -C $REPO worktree add -b $BRANCH $WT_PATH $BASE"
-    echo "session: rex new \"$LABEL\" -c $WT_PATH${FOCUS/--no-focus/}"
+    if [ -n "$SESSION_ID" ]; then
+      echo "tab:     rex window new \"$LABEL\" -s $SESSION_ID -c $WT_PATH${FOCUS/--no-focus/ --focus=false}"
+    else
+      echo "session: rex new \"$LABEL\" -c $WT_PATH${FOCUS/--no-focus/}"
+    fi
   fi
   echo "run:     $AGENT_CMD"
   exit 0
@@ -139,19 +155,25 @@ else
   mkdir -p "$(dirname "$WT_PATH")"
   git -C "$REPO" worktree add --quiet -b "$BRANCH" "$WT_PATH" "$BASE" || die "git worktree add failed"
   wt_path="$WT_PATH"
-  # Keep the worktree on failure: the session may exist even if Rex reported an error.
-  session_json="$(bash "$MUX" new-session --label "$LABEL" --cwd "$wt_path" ${FOCUS/--no-focus/} -- \
+  # Keep the worktree on failure: the session/tab may exist even if Rex reported an error.
+  if [ -n "$SESSION_ID" ]; then
+    launch=(new-tab --session "$SESSION_ID") kind=tab check="rex window ls -s $SESSION_ID"
+  else
+    launch=(new-session) kind=session check="rex ls"
+  fi
+  session_json="$(bash "$MUX" "${launch[@]}" --label "$LABEL" --cwd "$wt_path" ${FOCUS/--no-focus/} -- \
     run-agent --agent "$AGENT" --profile "$PROFILE" -- "$INITIAL")" ||
-    die "Rex session launch failed; kept worktree $wt_path on branch $BRANCH. Check 'rex ls' for a
-session named \"$LABEL\" first; if there is none, start the agent with: $REX_RECOVER"
+    die "Rex $kind launch failed; kept worktree $wt_path on branch $BRANCH. Check '$check' for a
+$kind named \"$LABEL\" first; if there is none, start the agent with: $REX_RECOVER"
   pane_id="$(jq -r '.pane_id' <<<"$session_json")"
   ws_id="$(jq -r '.workspace_id' <<<"$session_json")"
-  # close-workspace ends this session only together with this worktree.
-  bash "$MUX" register-session "$ws_id" "$wt_path" ||
-    echo "start-task-agent: couldn't record $ws_id -> $wt_path; close-workspace will refuse it" >&2
+  window_id="$(jq -r '.window_id // empty' <<<"$session_json")"
+  # close-workspace ends this session (or closes this tab) only together with this worktree.
+  bash "$MUX" register-session "$ws_id" "$wt_path" ${window_id:+--window "$window_id"} ||
+    echo "start-task-agent: couldn't record ${window_id:-$ws_id} -> $wt_path; close-workspace will refuse it" >&2
 fi
 
-jq -n --arg backend "$BACKEND" --arg ws "$ws_id" --arg label "$LABEL" --arg pane "$pane_id" --arg path "$wt_path" --arg branch "$BRANCH" \
+jq -n --arg backend "$BACKEND" --arg ws "$ws_id" --arg win "${window_id:-}" --arg label "$LABEL" --arg pane "$pane_id" --arg path "$wt_path" --arg branch "$BRANCH" \
   --arg base "$BASE" --arg base_sha "$(git -C "$REPO" rev-parse --short "$BASE")" \
   --arg profile "$PROFILE" --arg agent "$AGENT" --arg prompt "$PROMPT_FILE" \
-  '{backend:$backend, workspace_id:$ws, label:$label, pane_id:$pane, worktree:$path, branch:$branch, base:$base, base_sha:$base_sha, agent:$agent, profile:$profile, prompt_file:$prompt}'
+  '{backend:$backend, workspace_id:$ws, window_id:(if $win == "" then null else $win end), label:$label, pane_id:$pane, worktree:$path, branch:$branch, base:$base, base_sha:$base_sha, agent:$agent, profile:$profile, prompt_file:$prompt}'

@@ -54,6 +54,21 @@ if name == 'rex':
     elif args[0] == 'new':
         print(json.dumps({'session_id': 'session:s1',
                           'initial_windows': [{'block_ids': ['block:b1']}]}))
+    elif args[:2] == ['session', 'inspect']:
+        if args[2] == 'missing':
+            sys.exit(1)
+        print(json.dumps({'session_id': 'session:shared', 'label': args[2]}))
+    elif args[:2] == ['window', 'new']:
+        print(json.dumps({'window_id': 'window:w1', 'block_ids': ['block:t1']}))
+    elif args[:2] == ['window', 'inspect']:
+        sys.exit(2)  # real Rex resolves a bare window id only in the caller's session
+    elif args[:2] == ['window', 'ls']:
+        # REX_WINDOWS: {"session:x": ["window:a", ...]}; a missing session fails.
+        session = argv[argv.index('-s') + 1]
+        wins = json.loads(os.environ.get('REX_WINDOWS', '{}'))
+        if session not in wins:
+            sys.exit(1)
+        print(json.dumps({'windows': [{'window_id': w} for w in wins[session]]}))
 elif name == 'herdr':
     if args[:2] == ['agent', 'get']:
         print(json.dumps({'result': {'agent': {'agent_status': 'idle'}}}))
@@ -374,6 +389,66 @@ class AgentMuxTests(unittest.TestCase):
                        capture_output=True)
         self.assertEqual(self.calls()[0], [a for a in new if a != "--json"])
 
+    def test_rex_new_tab_opens_a_named_tab_in_the_session(self):
+        result = self.mux("new-tab", "--session", "scheduling indy", "--label", "GET-1 demo",
+                          "--cwd", str(self.root), "--", "true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"workspace_id": "session:shared",
+                                                     "window_id": "window:w1",
+                                                     "pane_id": "block:t1"})
+        new = next(c for c in self.calls() if c[:3] == ["rex", "window", "new"])
+        head = new[:new.index("--")]
+        self.assertEqual(head[3:6], ["GET-1 demo", "-s", "session:shared"])
+        self.assertIn("--focus=false", head)  # don't yank the shared session's active tab
+        self.assertIn("--interactive", head)
+
+    def test_rex_new_tab_refuses_unknown_session(self):
+        result = self.mux("new-tab", "--session", "missing", "--label", "L", "--", "true")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no such Rex session", result.stderr)
+        self.assertFalse(any(c[:3] == ["rex", "window", "new"] for c in self.calls()))
+
+    def test_launch_command_reproduces_new_tab_argv(self):
+        cmd = ["python3", "-c", "import sys; print(sys.argv)", "multi\nline 'q'"]
+        printed = self.mux("launch-command", "--session", "session:shared", "--label", "GET-1 demo",
+                           "--cwd", str(self.root), "--", *cmd)
+        self.assertEqual(printed.returncode, 0, printed.stderr)
+        self.mux("new-tab", "--session", "session:shared", "--label", "GET-1 demo",
+                 "--cwd", str(self.root), "--", *cmd)
+        new = next(c for c in self.calls() if c[:3] == ["rex", "window", "new"])
+        self.log.unlink()
+        subprocess.run(["bash", "-c", printed.stdout], env=self.env, check=True,
+                       capture_output=True)
+        self.assertEqual(self.calls()[0],
+                         [a for a in new if a not in ("--json", "--focus=false")])
+
+    def other_session_tab(self):
+        # The tab lives in a session other than the caller's.
+        self.env.update(REX_SESSIONS="session:mine,session:shared",
+                        REX_WINDOWS=json.dumps({"session:mine": ["window:m1"],
+                                                "session:shared": ["window:w1"]}))
+
+    def test_rex_tab_session_searches_every_session(self):
+        self.other_session_tab()
+        result = self.mux("tab-session", "window:w1")
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "session:shared"))
+        self.assertNotEqual(self.mux("tab-session", "window:gone").returncode, 0)
+
+    def test_rex_close_workspace_closes_a_tab_not_the_session(self):
+        self.other_session_tab()
+        self.assertEqual(self.mux("close-workspace", "window:w1").returncode, 0)
+        self.assertEqual(self.calls()[-1],
+                         ["rex", "window", "close", "-s", "session:shared", "window:w1"])
+        self.assertFalse(any(c[:2] == ["rex", "kill"] for c in self.calls()))
+
+    def test_rex_panes_of_a_tab_lists_only_that_window(self):
+        self.other_session_tab()
+        result = self.mux("panes", "window:w1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ls = next(c for c in self.calls() if c[:3] == ["rex", "block", "ls"])
+        self.assertEqual(ls[ls.index("-w") + 1], "window:w1")
+        self.assertEqual(ls[ls.index("-s") + 1], "session:shared")
+
     # --- herdr parity -----------------------------------------------------
 
     def use_herdr(self):
@@ -448,6 +523,66 @@ class AgentMuxTests(unittest.TestCase):
         self.env["REX_LS_FAIL"] = "1"
         self.mux("register-session", "session:s4", str(self.git_worktree("d")))
         self.assertEqual(self.mux("session-record", "session:s1").returncode, 0)
+
+    def test_rex_tab_record_is_keyed_by_window(self):
+        self.env["XDG_STATE_HOME"] = str(self.root / "state")
+        a, b = self.git_worktree("a"), self.git_worktree("b", "me/other")
+        self.env.update(REX_SESSIONS="session:shared",
+                        REX_WINDOWS=json.dumps({"session:shared": ["window:w1", "window:w2"]}))
+        for win, wt in (("window:w1", a), ("window:w2", b)):
+            r = self.mux("register-session", "session:shared", str(wt), "--window", win)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        rec = json.loads(self.mux("session-record", "window:w1").stdout)
+        self.assertEqual((rec["session_id"], rec["window_id"], rec["branch"]),
+                         ("session:shared", "window:w1", "me/task"))
+        # The shared session itself has no record: ending it isn't a task close.
+        self.assertNotEqual(self.mux("session-record", "session:shared").returncode, 0)
+        tabs = json.loads(self.mux("tab-records", "session:shared").stdout)
+        self.assertEqual(sorted(t["window_id"] for t in tabs), ["window:w1", "window:w2"])
+        self.assertEqual(self.mux("register-session", "window:w1", "--closing").returncode, 0)
+        self.assertTrue(json.loads(self.mux("session-record", "window:w1").stdout)["closing"])
+
+    def test_rex_moved_tab_keeps_its_record_and_counts_in_its_new_session(self):
+        self.env["XDG_STATE_HOME"] = str(self.root / "state")
+        self.env.update(REX_SESSIONS="session:shared",
+                        REX_WINDOWS=json.dumps({"session:shared": ["window:w1"]}))
+        self.mux("register-session", "session:shared", str(self.git_worktree("a")),
+                 "--window", "window:w1")
+        # rex window move window:w1 --to session:task (and the old session ends).
+        self.env.update(REX_SESSIONS="session:task,session:new",
+                        REX_WINDOWS=json.dumps({"session:task": ["window:t", "window:w1"],
+                                                "session:new": ["window:w2"]}))
+        r = self.mux("register-session", "session:new", str(self.git_worktree("b", "me/b")),
+                     "--window", "window:w2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.mux("session-record", "window:w1").returncode, 0)
+        tabs = json.loads(self.mux("tab-records", "session:task").stdout)
+        self.assertEqual([t["window_id"] for t in tabs], ["window:w1"])
+        self.assertEqual(json.loads(self.mux("tab-records", "session:new").stdout)[0]["window_id"],
+                         "window:w2")
+
+    def test_rex_tab_records_are_never_pruned_by_registration(self):
+        # Rex can't list every tab atomically; a tab moved mid-scan would look gone.
+        self.env["XDG_STATE_HOME"] = str(self.root / "state")
+        self.env.update(REX_SESSIONS="session:a",
+                        REX_WINDOWS=json.dumps({"session:a": ["window:w1"]}))
+        self.mux("register-session", "session:a", str(self.git_worktree("a")),
+                 "--window", "window:w1")
+        # window:w1 is in no listed session (closed by hand, mid-move, or unlistable),
+        # and its recorded session has ended.
+        self.env.update(REX_SESSIONS="session:b,session:c",
+                        REX_WINDOWS=json.dumps({"session:c": ["window:w2"]}))
+        r = self.mux("register-session", "session:c", str(self.git_worktree("b", "me/b")),
+                     "--window", "window:w2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.mux("session-record", "window:w1").returncode, 0)
+        # tab-records counts only live tabs, and fails closed when a session can't be listed.
+        self.assertEqual(json.loads(self.mux("tab-records", "session:c").stdout)[0]["window_id"],
+                         "window:w2")
+        self.assertNotEqual(self.mux("tab-records", "session:b").returncode, 0)
+        # Explicit cleanup still works.
+        self.mux("unregister-session", "window:w1")
+        self.assertNotEqual(self.mux("session-record", "window:w1").returncode, 0)
 
     def test_rex_session_record_refuses_rebinding(self):
         self.env["XDG_STATE_HOME"] = str(self.root / "state")
