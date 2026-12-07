@@ -34,6 +34,8 @@ class StartReviewTests(unittest.TestCase):
             PI_SESSION_FILE=str(self.session),
             CALL_LOG=str(self.log),
         )
+        # Tests may run inside Rex; each test opts into a backend explicitly.
+        self.env.pop("REX_BLOCK", None)
         fake = """#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -49,10 +51,16 @@ elif args[:2] == ['pane', 'split']:
     print(json.dumps({'result': {'pane': {'pane_id': 'w1:p2'}}}))
 elif args[:2] == ['pane', 'run'] and os.environ.get('FAIL_START'):
     sys.exit(1)
+elif args[:2] == ['pane', 'swap'] and os.environ.get('FAIL_SWAP'):
+    sys.exit(1)
+elif name == 'rex' and 'split' in args:
+    if os.environ.get('FAIL_START'):
+        sys.exit(1)
+    print(json.dumps({'block_ids': ['block:new', os.environ['REX_BLOCK']]}))
 else:
     print('{}')
 """
-        for name in ("pi", "herdr", "run-agent"):
+        for name in ("pi", "herdr", "rex", "run-agent"):
             path = self.bin / name
             path.write_text(fake)
             path.chmod(0o755)
@@ -94,7 +102,7 @@ else:
         split = next(c for c in calls if c[:3] == ["herdr", "pane", "split"])
         self.assertIn("--no-focus", split)
         self.assertEqual(split[split.index("--pane") + 1], "w1:p1")
-        self.assertEqual(split[split.index("--cwd") + 1], str(self.root))
+        self.assertEqual(os.path.realpath(split[split.index("--cwd") + 1]), os.path.realpath(self.root))
         swap = next(c for c in calls if c[:3] == ["herdr", "pane", "swap"])
         self.assertEqual(swap[3:], ["--source-pane", "w1:p1", "--target-pane", "w1:p2"])
         launch = next(c for c in calls if c[:3] == ["herdr", "pane", "run"])
@@ -125,6 +133,73 @@ else:
         self.assertEqual(run_dir.parent.stat().st_mode & 0o7777, 0o700)
         # Submission/wait is a separate agent step, never hidden in the launcher.
         self.assertFalse(any(c[:3] == ["herdr", "agent", "prompt"] for c in calls))
+
+    def use_rex(self):
+        for key in ("HERDR_ENV", "HERDR_PANE_ID"):
+            self.env.pop(key)
+        self.env["REX_BLOCK"] = "block:parent"
+        self.env["SHELL"] = "/bin/zsh"
+
+    def test_rex_launches_exact_fork_on_left_without_focus_change(self):
+        self.use_rex()
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        calls = self.calls()
+        self.assertFalse(any(c[0] == "herdr" for c in calls))
+        split = next(c for c in calls if c[0] == "rex" and "split" in c)
+        self.assertEqual(split[split.index("-b") + 1], "block:parent")
+        # Targeting must reach rex, not the launched command after "--".
+        self.assertLess(split.index("-b"), split.index("--"))
+        self.assertLess(split.index("-s"), split.index("--"))
+        self.assertIn("--split=left", split)
+        self.assertIn("--focus=false", split)
+        self.assertEqual(os.path.realpath(split[split.index("-c") + 1]), os.path.realpath(self.root))
+        self.assertIn("--interactive", split)
+        wrapper = split[split.index("--") + 1 :]
+        # argv passes through unquoted; the pane keeps a shell after the agent exits.
+        self.assertEqual(wrapper[:2], ["bash", "-c"])
+        self.assertIn('exec "${SHELL:-/bin/bash}" -il', wrapper[2])
+        command = wrapper[4:]
+        self.assertEqual(command[:3], ["run-agent", "--profile", "indigo"])
+        self.assertIn("--no-update", command)
+        native = command[command.index("--") + 3 :]
+        snapshot = Path(native[native.index("--fork") + 1])
+        self.assertEqual(snapshot.read_bytes(), self.session.read_bytes())
+        self.assertEqual(native[native.index("--model") + 1], "openai/gpt-6.2-sol")
+        self.assertEqual(data["pane_id"], "block:new")
+        self.assertEqual(data["parent_pane_id"], "block:parent")
+        self.assertEqual(data["backend"], "rex")
+        self.assertFalse(any(c[0] == "rex" and "send" in c for c in calls))
+
+    def test_swap_failure_still_reports_pane(self):
+        self.env["FAIL_SWAP"] = "1"
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("reviewer pane=w1:p2", result.stderr)
+        calls = self.calls()
+        self.assertFalse(any(c[:3] == ["herdr", "pane", "run"] for c in calls))
+        self.assertFalse(any("close" in c for c in calls))
+        for line in result.stderr.splitlines():
+            if line.startswith("run_dir="):
+                shutil.rmtree(line.removeprefix("run_dir="))
+
+    def test_rex_start_failure_reports_run_dir(self):
+        self.use_rex()
+        self.env["FAIL_START"] = "1"
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(sum(c[0] == "rex" and "split" in c for c in self.calls()), 1)
+        for line in result.stderr.splitlines():
+            if line.startswith("run_dir="):
+                shutil.rmtree(line.removeprefix("run_dir="))
+
+    def test_refuses_outside_herdr_and_rex(self):
+        self.env.pop("HERDR_ENV")
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not running inside herdr", result.stderr)
+        self.assertEqual(self.calls(), [])
 
     def test_root_validation_failure_prevents_copying_or_pane_creation(self):
         # Deny the real root's mode check without changing a shared live directory.

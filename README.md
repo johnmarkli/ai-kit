@@ -10,6 +10,7 @@ Minimal, repo-agnostic setup for reusable AI coding-agent context.
 - `agents/AGENTS.lang.ts.md` - TypeScript-specific conventions
 - `agents/profiles.yaml` - profile-based context composition
 - `skills/` - reusable skill packs (`skills/<skill-name>/SKILL.md`)
+- `skills/_shared/agent-mux.sh` - pane control for skills that drive other agents; works under herdr or Rex
 - `scripts/run-agent.sh` - profile-aware context composer + launcher
 
 ## What `run-agent.sh` does
