@@ -45,6 +45,34 @@ elif name == 'gh':
         print(cfg['threads'])
 """
 
+# Rex: sessions don't know their worktree; blocks show pi screens from the config.
+FAKE += r"""elif name == 'rex':
+    argv, a, i = args, [], 0
+    while i < len(argv):                      # drop -s/-b targeting flags
+        if argv[i] in ('-s', '-b'):
+            i += 2
+            continue
+        a.append(argv[i]); i += 1
+    border = '\u2500' * 20
+    idle = f'{border}\n\n{border}\n~/wt\nstats\n'
+    working = f'\u283c Working... (esc to interrupt)\n{idle}'
+    if a[:2] == ['session', 'inspect']:
+        print(json.dumps({'session_id': 'session:s9', 'label': 'TST-1 thing'}))
+    elif a[:2] == ['block', 'ls']:
+        print(json.dumps({'blocks': [{'block_id': b, 'label': 'shell',
+                                      'creator_name': 'com.superlogical.terminal'}
+                                     for b in cfg['rex_blocks']]}))
+    elif a[:1] == ['capture']:
+        target = argv[argv.index('-b') + 1]
+        print(working if cfg['rex_blocks'][target] == 'working' else idle, end='')
+    elif a[:2] == ['do', 'com.superlogical.terminal.title']:
+        print(json.dumps({'title': '\u03c0 - wt', 'owner': {'pid': int(os.environ['OWNER_PID'])}}))
+    elif a[:1] == ['kill']:
+        pass
+    else:
+        sys.exit(2)
+"""
+
 
 def git(cwd, *args):
     return subprocess.run(
@@ -59,7 +87,7 @@ class CloseWorkspaceTests(unittest.TestCase):
         root = Path(self.temp.name)
         self.bin = root / "bin"
         self.bin.mkdir()
-        for name in ("herdr", "gh"):
+        for name in ("herdr", "gh", "rex"):
             path = self.bin / name
             path.write_text(FAKE)
             path.chmod(0o755)
@@ -124,6 +152,8 @@ class CloseWorkspaceTests(unittest.TestCase):
             CALL_LOG=str(self.log),
             FAKE_CFG=str(self.cfg_path),
         )
+        # Herdr cases must not pick up a surrounding Rex session.
+        self.env.pop("REX_BLOCK", None)
 
     def pr(self, state, head=None):
         return {
@@ -356,6 +386,61 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("main checkout", r.stderr)
         self.assert_untouched()
+
+
+    # --- Rex ----------------------------------------------------------------
+
+    def use_rex(self, blocks=None):
+        for key in ("HERDR_ENV", "HERDR_WORKSPACE_ID", "HERDR_PANE_ID"):
+            self.env.pop(key)
+        self.env.update(REX_BLOCK="block:self", OWNER_PID=str(os.getpid()))
+        self.cfg["rex_blocks"] = blocks or {"block:self": "idle", "block:peer": "idle"}
+
+    def run_rex(self, *extra, cwd=None):
+        self.cfg_path.write_text(json.dumps(self.cfg))
+        r = subprocess.run(["bash", str(SCRIPT), *extra], env=self.env, cwd=cwd or self.wt,
+                           text=True, capture_output=True, check=False)
+        out = json.loads(r.stdout) if r.stdout.strip().startswith("{") else None
+        return r, out
+
+    def test_rex_ready_uses_cwd_worktree_and_plans_rex_kill(self):
+        self.use_rex()
+        r, out = self.run_rex()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((out["status"], out["workspace_id"], out["label"]),
+                         ("ready", "session:s9", "TST-1 thing"))
+        self.assertEqual(os.path.realpath(out["worktree"]), os.path.realpath(self.wt))
+        self.assertEqual(out["actions"][-1], "rex kill session:s9")
+        self.assertFalse(any(c[0] == "herdr" for c in self.calls()))
+
+    def test_rex_worktree_flag_overrides_cwd(self):
+        self.use_rex()
+        r, out = self.run_rex("--worktree", str(self.wt), cwd=self.bin)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(os.path.realpath(out["worktree"]), os.path.realpath(self.wt))
+
+    def test_rex_refuses_main_checkout(self):
+        self.use_rex()
+        r, _ = self.run_rex(cwd=self.repo)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("main checkout", r.stderr)
+        self.assertFalse(any(c[:2] == ["rex", "kill"] for c in self.calls()))
+
+    def test_rex_busy_agent_blocks(self):
+        self.use_rex({"block:self": "idle", "block:peer": "working"})
+        r, out = self.run_rex()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertTrue(any("block:peer" in b and "working" in b for b in out["blockers"]),
+                        out["blockers"])
+
+    def test_rex_execute_removes_worktree_then_kills_session_last(self):
+        self.use_rex()
+        r, out = self.run_rex("--execute")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(out["status"], "closed")
+        self.assertFalse(self.wt.exists())
+        rex_calls = [c for c in self.calls() if c[0] == "rex"]
+        self.assertEqual(rex_calls[-1], ["rex", "kill", "session:s9"])
 
 
 if __name__ == "__main__":

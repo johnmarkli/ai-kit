@@ -1,0 +1,426 @@
+#!/usr/bin/env bash
+# agent-mux — one interface for driving agent panes under herdr or Rex.
+#
+# Skills call this instead of `herdr`/`rex` directly. The herdr backend issues the
+# same commands the skills used before; the Rex backend maps them onto the rex CLI.
+#
+# Usage:
+#   agent-mux.sh backend                        # print herdr | rex (fails outside both)
+#   agent-mux.sh self                           # current pane id
+#   agent-mux.sh split-left --cwd DIR -- CMD... # new pane left of self, no focus change,
+#                                               # runs CMD in a shell; prints new pane id
+#   agent-mux.sh new-session --label L --cwd DIR [--focus] -- CMD...
+#                                               # Rex only: new session running CMD;
+#                                               # prints {workspace_id, pane_id} JSON
+#   agent-mux.sh launch-command --label L --cwd DIR -- CMD...
+#                                               # Rex only: print that new-session command
+#   agent-mux.sh run PANE CMDLINE               # type CMDLINE + Enter into PANE's shell
+#   agent-mux.sh read PANE [--lines N]          # recent unwrapped output (default 600)
+#   agent-mux.sh status PANE                    # idle|working|blocked|done|unknown|gone
+#   agent-mux.sh wait PANE [--timeout MS]       # until not working; prints final status
+#   agent-mux.sh prompt PANE FILE [--wait MS]   # submit FILE's text as one prompt
+#   agent-mux.sh keys PANE KEY...               # press keys (e.g. down enter)
+#   agent-mux.sh peers                          # other agent panes in this workspace (JSON)
+#   agent-mux.sh panes [WORKSPACE]              # all panes incl. labels (JSON)
+#   agent-mux.sh label PANE TEXT                # set a pane's label
+#   agent-mux.sh workspace                      # current workspace / Rex session id
+#   agent-mux.sh close-workspace WORKSPACE      # close a workspace / end a Rex session
+#
+# Rex has no agent detection. A pane counts as pi only while its terminal title
+# starts with "π" and the process that set that title is still running; pi's live
+# UI at the bottom of the screen then gives working / blocked (dialog) / idle.
+# Anything else is "unknown". `prompt` only types into an empty pi editor.
+#
+# Known limits (Rex only; best effort, fails safe by refusing when unsure):
+# - Check-then-send isn't atomic: pi may exit or open a dialog between steps.
+# - Before Enter, the editor must show the paste (pi's "[paste #" placeholder, the
+#   prompt's last line as the editor's bottom line, or its first 20 characters).
+#   A dialog repeating that text right after the paste could still get the Enter;
+#   a last line that wraps oddly (wide/CJK text, deep indent) is refused instead.
+# - A draft ending in a divider exactly as wide as the editor, or a labelled one
+#   ("── notes ──"), can look like an empty editor.
+# - Relies on pi's title, editor borders, Working indicator and dialog key help;
+#   if pi changes them, status degrades to "unknown" and `prompt` refuses.
+# - Rex's capture can lose scrollback after pi redraws (e.g. after compaction), so
+#   long reports should be written to a file rather than read from the screen.
+set -euo pipefail
+
+die() { echo "agent-mux: $*" >&2; exit 1; }
+
+backend() {
+  # herdr wins when nested: HERDR_PANE_ID is the innermost pane.
+  if [[ "${HERDR_ENV:-}" = 1 ]]; then echo herdr
+  elif [[ -n "${REX_BLOCK:-}" ]]; then echo rex
+  else return 1; fi
+}
+
+BACKEND="$(backend)" || die "not running inside herdr (HERDR_ENV=1) or Rex (REX_BLOCK)"
+command -v "$BACKEND" >/dev/null || die "$BACKEND not on PATH"
+command -v jq >/dev/null || die "jq not on PATH"
+
+self_pane() {
+  case "$BACKEND" in
+    herdr) [[ -n "${HERDR_PANE_ID:-}" ]] || die "HERDR_PANE_ID is required"; echo "$HERDR_PANE_ID" ;;
+    rex) echo "$REX_BLOCK" ;;
+  esac
+}
+
+# rexb BLOCK SUBCOMMAND ARGS...: a full Rex block id also names its session, so
+# target both to reach any session. The flags go right after the subcommand so they
+# never land after a "--" that starts a launched command.
+rexb() { local b="$1" sub="$2"; shift 2; rex "$sub" -s "$b" -b "$b" "$@"; }
+
+# Rex options + command for a new terminal that runs CMD with its argv intact, then
+# drops to an interactive shell (like typing into herdr's shell). --interactive gives
+# CMD the same environment as that shell, including ~/.zshrc.
+rex_launch() {
+  REX_LAUNCH=(--interactive -- bash -c '"$@"; exec "${SHELL:-/bin/bash}" -il' agent-mux "$@")
+}
+
+rex_screen() { rexb "$1" capture --unwrap --trim 2>/dev/null; }
+
+# Is pi in the foreground? pi titles the terminal "π - …"; shells may not reset the
+# title when pi exits, so the title's owner (Rex reports the process-group leader)
+# must still run and must not have become a bare interactive shell, e.g. a launch
+# wrapper that exec'd "$SHELL -il" under the same pid.
+rex_pi_running() {
+  local info title pid args
+  info="$(rexb "$1" do com.superlogical.terminal.title --json 2>/dev/null)" || return 1
+  title="$(jq -r '.title // ""' <<<"$info")"
+  pid="$(jq -r '.owner.pid // empty' <<<"$info")"
+  [[ "$title" == π* && -n "$pid" ]] || return 1
+  args="$(ps -o args= -p "$pid" 2>/dev/null)" || return 1
+  ! grep -qE '^-?([^ ]*/)?(zsh|bash|fish|sh|dash|ksh|tcsh)( --?[A-Za-z][A-Za-z-]*)*[[:space:]]*$' <<<"$args"
+}
+
+# pi's live UI sits at the very bottom: an upper editor border (labelled
+# "── ⠼ Working ──" while busy, or with a "Working... (esc to interrupt)" line just
+# above it), the editor or a dialog, a lower border, then a short footer. Only those
+# positions are inspected, never transcript text. (─) is grouped so repetition works
+# byte-wise in non-UTF-8 locales too.
+is_border() { grep -qE '^[[:space:]]*(─){2,}(.*(─){2,})?[[:space:]]*$' <<<"$1"; }
+
+# The editor's upper border: same width as the lower one (pi draws both across the
+# editor), or labelled ("── ⠼ Working ──"). A shorter or longer plain divider is
+# just text, e.g. the last line of a draft. Comparing with whitespace removed and
+# testing "plain" by stripping ─ bytes works the same in any locale.
+is_upper_border() {
+  local line="$1" lower="$2"
+  is_border "$line" || return 1
+  [[ -n "${line//[─[:space:]]/}" ]] && return 0
+  [[ "${line//[[:space:]]/}" = "${lower//[[:space:]]/}" ]]
+}
+
+# stdin: screen text; prints working | blocked | idle | draft | editor | unknown.
+#   idle   = empty editor (borders adjacent once blank lines are dropped)
+#   draft  = idle with unsent text in the editor (status reports it as idle)
+#   editor = (editor-only mode) pi's editor framed by both borders and showing the
+#            paste: "[paste #…]" or NEEDLE between them
+# With "editor-only NEEDLE", used after pasting: the editor holds our own text, so
+# it isn't read as a dialog; instead the paste itself must be visible in the editor.
+rex_ui_state() {
+  local lines=() l n i lower=-1 upper=-1 mode="${1:-}" needle="${2:-}"
+  while IFS= read -r l; do [[ "$l" =~ ^[[:space:]]*$ ]] || lines+=("$l"); done
+  n=${#lines[@]}
+  # The lower border is followed only by pi's footer (a few lines).
+  for (( i = n - 1; i >= 0 && i >= n - 5; i-- )); do
+    if is_border "${lines[i]}"; then lower=$i; break; fi
+  done
+  (( lower > 0 )) || { echo unknown; return; }
+  # The upper border may sit far above a long draft, so search the whole screen.
+  for (( i = lower - 1; i >= 0; i-- )); do
+    if is_upper_border "${lines[i]}" "${lines[lower]}"; then upper=$i; break; fi
+  done
+  if [[ "$mode" = editor-only ]]; then
+    if (( upper >= 0 )); then
+      # A short last line could match unrelated text ("y" in "Continue in /y"), so it
+      # must be the editor's whole bottom line; longer ones match as a substring.
+      local bottom="${lines[lower-1]}"
+      bottom="${bottom#"${bottom%%[![:space:]]*}"}"; bottom="${bottom%"${bottom##*[![:space:]]}"}"
+      if (( ${#needle} < 8 )) && [[ -n "$needle" && "$bottom" = "$needle" ]]; then
+        echo editor; return
+      fi
+      for (( i = upper + 1; i < lower; i++ )); do
+        if [[ "${lines[i]}" == *"[paste #"* ||
+              ( ${#needle} -ge 8 && "${lines[i]}" == *"$needle"* ) ]]; then
+          echo editor; return
+        fi
+      done
+    fi
+    echo unknown; return
+  fi
+  # A dialog replaces the editor; its key help sits directly above the lower border.
+  if grep -qiE '↑↓ navigate|enter (to )?select|esc(ape)?/ctrl\+c (to )?cancel' <<<"${lines[lower-1]}"; then
+    echo blocked; return
+  fi
+  (( upper >= 0 )) || { echo unknown; return; }
+  if grep -q 'Working' <<<"${lines[upper]}" ||
+     { (( upper > 0 )) && grep -qE \
+         '^[[:space:]]*([^[:space:]]+[[:space:]]+)?Working\.\.\.[[:space:]]*\([^)]*to interrupt\)[[:space:]]*$' \
+         <<<"${lines[upper-1]}"; }; then
+    echo working
+  elif (( upper == lower - 1 )); then
+    echo idle
+  else
+    echo draft
+  fi
+}
+
+# rex_state PANE [editor-only NEEDLE]: raw UI state, or unknown/gone when pi isn't running.
+rex_state() {
+  local screen
+  screen="$(rex_screen "$1")" || { echo gone; return; }
+  rex_pi_running "$1" || { echo unknown; return; }
+  rex_ui_state "${2:-}" "${3:-}" <<<"$screen"
+}
+
+rex_status() {
+  local s
+  s="$(rex_state "$1")"
+  case "$s" in draft) echo idle ;; *) echo "$s" ;; esac
+}
+
+cmd_status() {
+  local pane="$1"
+  case "$BACKEND" in
+    herdr) herdr agent get "$pane" | jq -r '.result.agent.agent_status // "unknown"' ;;
+    rex) rex_status "$pane" ;;
+  esac
+}
+
+# Prints the final status; exits non-zero on timeout or a herdr error.
+cmd_wait() {
+  local pane="$1" timeout_ms="${2:-120000}" rc=0
+  case "$BACKEND" in
+    herdr)
+      herdr agent wait "$pane" --timeout "$timeout_ms" >/dev/null || rc=$?
+      cmd_status "$pane" || true
+      return "$rc" ;;
+    rex)
+      local deadline=$(( $(date +%s) + timeout_ms / 1000 )) s
+      while :; do
+        s="$(rex_status "$pane")"
+        [[ "$s" = working ]] || { echo "$s"; return 0; }
+        (( $(date +%s) < deadline )) || { echo working; return 124; }
+        sleep 2
+      done ;;
+  esac
+}
+
+sub="${1:-}"; [[ $# -gt 0 ]] && shift
+case "$sub" in
+  backend) echo "$BACKEND" ;;
+  self) self_pane ;;
+
+  split-left)
+    cwd="$PWD"
+    while [[ $# -gt 0 && "$1" != -- ]]; do
+      case "$1" in --cwd) cwd="$2"; shift 2 ;; *) die "split-left: unknown argument: $1" ;; esac
+    done
+    [[ "${1:-}" = -- ]] && shift
+    [[ $# -gt 0 ]] || die "split-left: command required after --"
+    parent="$(self_pane)"
+    case "$BACKEND" in
+      herdr)
+        split="$(herdr pane split --pane "$parent" --direction right --cwd "$cwd" --no-focus)"
+        pane="$(jq -er '.result.pane.pane_id' <<<"$split")"
+        # Print the id first so callers can report the pane if a later step fails.
+        echo "$pane"
+        # Herdr supports only right/down splits. Swap identities to put the new pane left.
+        herdr pane swap --source-pane "$parent" --target-pane "$pane" >/dev/null
+        printf -v line '%q ' "$@"
+        herdr pane run "$pane" "$line" >/dev/null || die "pane run failed for $pane" ;;
+      rex)
+        rex_launch "$@"
+        out="$(rexb "$parent" split --split=left --focus=false -c "$cwd" --json "${REX_LAUNCH[@]}")"
+        jq -er --arg p "$parent" '[.block_ids[] | select(. != $p)][0]' <<<"$out" ;;
+    esac ;;
+
+  new-session)
+    [[ "$BACKEND" = rex ]] || die "new-session: herdr callers create workspaces with 'herdr worktree create'"
+    label="" cwd="$PWD" focus=0
+    while [[ $# -gt 0 && "$1" != -- ]]; do
+      case "$1" in
+        --label) label="$2"; shift 2 ;;
+        --cwd) cwd="$2"; shift 2 ;;
+        --focus) focus=1; shift ;;
+        *) die "new-session: unknown argument: $1" ;;
+      esac
+    done
+    [[ "${1:-}" = -- ]] && shift
+    [[ -n "$label" && $# -gt 0 ]] || die "new-session: --label and a command are required"
+    rex_launch "$@"
+    out="$(rex new "$label" -c "$cwd" --json "${REX_LAUNCH[@]}")"
+    sid="$(jq -er '.session_id' <<<"$out")"
+    pane="$(jq -er '.initial_windows[0].block_ids[0]' <<<"$out")"
+    if [[ $focus = 1 ]]; then
+      rex do session.select session_id="$sid" >/dev/null 2>&1 ||
+        echo "agent-mux: could not focus $sid (Rex Remote Control off?)" >&2
+    fi
+    jq -n --arg ws "$sid" --arg pane "$pane" '{workspace_id:$ws, pane_id:$pane}' ;;
+
+  launch-command)
+    # Prints the shell command new-session would run, for users to paste on recovery.
+    [[ "$BACKEND" = rex ]] || die "launch-command: Rex only"
+    label="" cwd="$PWD"
+    while [[ $# -gt 0 && "$1" != -- ]]; do
+      case "$1" in
+        --label) label="$2"; shift 2 ;;
+        --cwd) cwd="$2"; shift 2 ;;
+        *) die "launch-command: unknown argument: $1" ;;
+      esac
+    done
+    [[ "${1:-}" = -- ]] && shift
+    [[ -n "$label" && $# -gt 0 ]] || die "launch-command: --label and a command are required"
+    rex_launch "$@"
+    printf -v line '%q ' rex new "$label" -c "$cwd" "${REX_LAUNCH[@]}"
+    echo "${line% }" ;;
+
+  run)
+    [[ $# -eq 2 ]] || die "run: PANE CMDLINE required"
+    case "$BACKEND" in
+      herdr) herdr pane run "$1" "$2" >/dev/null ;;
+      rex) rexb "$1" send "$2" && rexb "$1" send-key enter ;;
+    esac ;;
+
+  read)
+    pane="${1:?read: PANE required}"; shift; lines=600
+    [[ "${1:-}" = --lines ]] && lines="$2"
+    case "$BACKEND" in
+      herdr) herdr agent read "$pane" --source recent-unwrapped --lines "$lines" 2>/dev/null ||
+             herdr pane read "$pane" --source recent-unwrapped --lines "$lines" ;;
+      rex) rex_screen "$pane" | tail -n "$lines" ;;
+    esac ;;
+
+  status) cmd_status "${1:?status: PANE required}" ;;
+
+  wait)
+    pane="${1:?wait: PANE required}"; shift; t=120000
+    [[ "${1:-}" = --timeout ]] && t="$2"
+    cmd_wait "$pane" "$t" ;;
+
+  prompt)
+    pane="${1:?prompt: PANE required}" file="${2:?prompt: FILE required}"; shift 2
+    [[ -s "$file" && -r "$file" ]] || die "prompt: unreadable or empty file: $file"
+    grep -q '[^[:space:]]' "$file" || die "prompt: file has only whitespace: $file"
+    wait_ms=""
+    [[ "${1:-}" = --wait ]] && wait_ms="$2"
+    case "$BACKEND" in
+      herdr)
+        if [[ -n "$wait_ms" ]]; then
+          # Keep herdr's exit status; the observed pane status is printed separately.
+          rc=0
+          herdr agent prompt "$pane" "$(<"$file")" --wait --timeout "$wait_ms" >/dev/null || rc=$?
+          cmd_status "$pane" || true
+          exit "$rc"
+        fi
+        herdr agent prompt "$pane" "$(<"$file")" >/dev/null ;;
+      rex)
+        # Best effort: only type into pi's empty editor, never a shell, a dialog, a
+        # busy agent, or someone's unsent draft. Rex can't make check-and-send
+        # atomic, so check again before pressing Enter.
+        s="$(rex_state "$pane")"
+        [[ "$s" != draft ]] || die "prompt: $pane has unsent text in its editor; inspect it before sending"
+        [[ "$s" = idle ]] || die "prompt: $pane is $s, not idle; inspect it before sending"
+        # Bracketed paste keeps newlines inside one prompt instead of submitting early.
+        { printf '\033[200~'; cat -- "$file"; printf '\033[201~'; } | rexb "$pane" send
+        sleep 0.5
+        # The editor now holds our text, so don't read it as a dialog; instead require
+        # the paste to be visible in pi's editor: pi's "[paste #N …]" placeholder, or
+        # the start of the prompt's last line (a new screen line, so wrapping can't
+        # split its first characters).
+        needle="$(grep -v '^[[:space:]]*$' "$file" | tail -n 1)"
+        needle="${needle#"${needle%%[![:space:]]*}"}"
+        needle="${needle:0:20}"
+        s="$(rex_state "$pane" editor-only "$needle")"
+        [[ "$s" = editor ]] ||
+          die "prompt: $pane no longer shows the pasted text in pi's editor ($s); Enter was not pressed, inspect it"
+        rexb "$pane" send-key enter
+        if [[ -n "$wait_ms" ]]; then
+          # Give the agent up to 20s to pick the prompt up; very fast replies may
+          # finish before "working" is ever visible, which is also fine.
+          for _ in $(seq 1 10); do
+            [[ "$(rex_status "$pane")" = idle ]] || break
+            sleep 2
+          done
+          cmd_wait "$pane" "$wait_ms"
+        fi ;;
+    esac ;;
+
+  keys)
+    pane="${1:?keys: PANE required}"; shift
+    [[ $# -gt 0 ]] || die "keys: at least one KEY required"
+    case "$BACKEND" in
+      herdr) herdr pane send-keys "$pane" "$@" >/dev/null ;;
+      rex) for k in "$@"; do rexb "$pane" send-key "$k"; done ;;
+    esac ;;
+
+  peers)
+    me="$(self_pane)"
+    case "$BACKEND" in
+      herdr)
+        ws="${HERDR_WORKSPACE_ID:?HERDR_WORKSPACE_ID unset}"
+        herdr agent list | jq -c --arg ws "$ws" --arg self "$me" \
+          '[.result.agents[] | select(.workspace_id == $ws and .pane_id != $self)
+            | {pane_id, agent, agent_status, cwd}]' ;;
+      rex)
+        # Rex reports neither cwd nor agent kind; only panes running pi count.
+        for b in $(rex block ls --json -s "$me" |
+                   jq -r --arg self "$me" '.blocks[] | select(.block_id != $self
+                     and (.creator_name == "com.superlogical.terminal")) | .block_id'); do
+          s="$(rex_status "$b")"
+          [[ "$s" = unknown || "$s" = gone ]] && continue
+          jq -nc --arg p "$b" --arg s "$s" '{pane_id:$p, agent:"pi", agent_status:$s, cwd:null}'
+        done | jq -sc '.' ;;
+    esac ;;
+
+  label)
+    [[ $# -eq 2 ]] || die "label: PANE TEXT required"
+    case "$BACKEND" in
+      herdr) herdr pane rename "$1" "$2" >/dev/null ;;
+      rex) rex block rename -s "$1" "$1" "$2" >/dev/null ;;
+    esac ;;
+
+  workspace)
+    case "$BACKEND" in
+      herdr) echo "${HERDR_WORKSPACE_ID:?HERDR_WORKSPACE_ID unset}" ;;
+      rex) rex session inspect "$REX_BLOCK" --json | jq -er '.session_id' ;;
+    esac ;;
+
+  panes)
+    # All panes in a workspace (default: this one), including this pane, as JSON:
+    # [{pane_id, label, cwd, agent, agent_status}]. Rex reports no cwd (null) and no
+    # agent kind: panes running pi get agent "pi" and a status, others null.
+    ws="${1:-}"
+    case "$BACKEND" in
+      herdr)
+        ws="${ws:-${HERDR_WORKSPACE_ID:?HERDR_WORKSPACE_ID unset}}"
+        herdr pane list --workspace "$ws" | jq -c '[.result.panes[]
+          | {pane_id, label: (.label // null), cwd: (.cwd // null),
+             agent: (.agent // null), agent_status: (.agent_status // null)}]' ;;
+      rex)
+        ws="${ws:-$REX_BLOCK}"
+        rex block ls --json -s "$ws" |
+          jq -r '.blocks[] | select(.creator_name == "com.superlogical.terminal")
+                 | [.block_id, (.label // "")] | @tsv' |
+          while IFS=$'\t' read -r b l; do
+            s="$(rex_status "$b")"
+            case "$s" in
+              unknown|gone) jq -nc --arg p "$b" --arg l "$l" \
+                '{pane_id:$p, label:($l | if . == "" then null else . end), cwd:null, agent:null, agent_status:null}' ;;
+              *) jq -nc --arg p "$b" --arg l "$l" --arg s "$s" \
+                '{pane_id:$p, label:($l | if . == "" then null else . end), cwd:null, agent:"pi", agent_status:$s}' ;;
+            esac
+          done | jq -sc '.' ;;
+    esac ;;
+
+  close-workspace)
+    [[ $# -eq 1 ]] || die "close-workspace: WORKSPACE required"
+    case "$BACKEND" in
+      herdr) herdr workspace close "$1" >/dev/null ;;
+      rex) rex kill "$1" >/dev/null ;;
+    esac ;;
+
+  ""|-h|--help) sed -n '2,45p' "$0" ;;
+  *) die "unknown command: $sub" ;;
+esac

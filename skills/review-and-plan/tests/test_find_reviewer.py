@@ -23,17 +23,42 @@ else:
 """
 
 
+# Rex: labelled blocks from FAKE_BLOCKS; every pane shows an idle pi editor whose
+# title is owned by a live, non-shell process.
+FAKE_REX = r"""#!/usr/bin/env python3
+import json, os, sys
+argv = sys.argv[1:]
+args, i = [], 0
+while i < len(argv):          # drop -s/-b targeting
+    if argv[i] in ('-s', '-b'):
+        i += 2
+        continue
+    args.append(argv[i]); i += 1
+if args[:2] == ['block', 'ls']:
+    print(json.dumps({'blocks': json.load(open(os.environ['FAKE_BLOCKS']))}))
+elif args[:1] == ['capture']:
+    border = '\u2500' * 20
+    print(f'{border}\n\n{border}\n~/repo\nstats\n', end='')
+elif args[:2] == ['do', 'com.superlogical.terminal.title']:
+    print(json.dumps({'title': '\u03c0 - repo', 'owner': {'pid': int(os.environ['OWNER_PID'])}}))
+else:
+    sys.exit(2)
+"""
+
+
 class FindReviewerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="find-reviewer-tests-")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        # Resolve symlinks (macOS /var -> /private/var): bash reports the physical $PWD.
+        self.root = Path(self.temp.name).resolve()
         self.repo = self.root / "repo"
         self.repo.mkdir()
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
-        (bin_dir / "herdr").write_text(FAKE_HERDR)
-        (bin_dir / "herdr").chmod(0o755)
+        for name, fake in (("herdr", FAKE_HERDR), ("rex", FAKE_REX)):
+            (bin_dir / name).write_text(fake)
+            (bin_dir / name).chmod(0o755)
         self.log = self.root / "calls.jsonl"
         self.panes_file = self.root / "panes.json"
         temp_root = subprocess.run(
@@ -49,7 +74,10 @@ class FindReviewerTests(unittest.TestCase):
             HERDR_PANE_ID="w1:p1",
             CALL_LOG=str(self.log),
             FAKE_PANES=str(self.panes_file),
+            OWNER_PID=str(os.getpid()),
         )
+        # Tests may run inside Rex; the herdr cases opt out of it explicitly.
+        self.env.pop("REX_BLOCK", None)
 
     def run_dir(self, run_id, reviews=()):
         d = self.temp_root / f"run.{run_id}"
@@ -118,6 +146,35 @@ class FindReviewerTests(unittest.TestCase):
         data = self.find(self.pane("w1:p3", "review-and-plan Stop4", agent=None, status="unknown"))
         self.assertEqual(data["status"], "none")
         self.assertEqual(data["stopped_panes"], ["w1:p3"])
+
+    def find_rex(self, blocks):
+        self.env.pop("HERDR_ENV")
+        self.env.pop("HERDR_PANE_ID")
+        self.env.update(REX_BLOCK="block:self", FAKE_BLOCKS=str(self.root / "blocks.json"))
+        (self.root / "blocks.json").write_text(json.dumps(
+            [{"block_id": b, "label": l, "creator_name": "com.superlogical.terminal"}
+             for b, l in blocks]))
+        r = subprocess.run(["bash", str(SCRIPT)], env=self.env, cwd=self.repo,
+                           text=True, capture_output=True, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_rex_uses_reviewer_json_cwd(self):
+        # Rex reports no pane cwd: the run dir's reviewer.json decides the repo match.
+        ours = self.run_dir("RexOurs1", reviews=[{"head": "abc"}])
+        (ours / "reviewer.json").write_text(json.dumps({"cwd": str(self.repo)}))
+        other = self.run_dir("RexOther1")
+        (other / "reviewer.json").write_text(json.dumps({"cwd": str(self.root / "elsewhere")}))
+        out = self.find_rex([("block:self", "shell"),
+                             ("block:other", "review-and-plan RexOther1"),
+                             ("block:ours", "review-and-plan RexOurs1")])
+        self.assertEqual((out["status"], out["pane_id"], out["agent_status"]),
+                         ("reusable", "block:ours", "idle"))
+        self.assertEqual(out["last_review"], {"head": "abc"})
+
+    def test_rex_skips_reviewer_whose_run_dir_is_gone(self):
+        out = self.find_rex([("block:gone", "review-and-plan RexGone1")])
+        self.assertEqual((out["status"], out["pane_id"]), ("none", None))
 
     def test_refuses_outside_herdr(self):
         self.env["HERDR_ENV"] = "0"

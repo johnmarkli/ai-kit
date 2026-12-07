@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# close-workspace — check a herdr worktree workspace for outstanding work; if none,
-# remove the worktree and local branch (kept while the PR is open), then close the
-# workspace. Temp dirs are listed, not deleted.
+# close-workspace — check a herdr worktree workspace (or Rex session) for outstanding
+# work; if none, remove the worktree and local branch (kept while the PR is open), then
+# close the workspace / end the Rex session. Temp dirs are listed, not deleted.
 #
 # Usage:
-#   close-workspace.sh [--workspace <id>] [--gh-repo <owner/name>] [--execute]
+#   close-workspace.sh [--workspace <id>] [--worktree <path>] [--gh-repo <owner/name>] [--execute]
 #
+# herdr knows each workspace's worktree. Rex doesn't, so there the worktree is
+# --worktree, or the git checkout containing the current directory.
 # Without --execute it only checks and prints the plan (always safe).
 # Prints JSON: workspace, worktree, branch, pr, blockers[], actions[], status.
 # Exit codes: 0 ok (checked or closed), 3 blocked (nothing changed), 1 error.
@@ -26,29 +28,47 @@ keepers() {
     p ~ ENVIRON["CW_ENV_RE"] || !(p ~ ENVIRON["CW_TOOL_RE"] || p ~ ENVIRON["CW_BUILD_RE"])'
 }
 
-WS="${HERDR_WORKSPACE_ID:-}" GH_REPO="" EXECUTE=0
+WS="" WT_ARG="" GH_REPO="" EXECUTE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --workspace) WS="$2"; shift 2 ;;
+    --worktree) WT_ARG="$2"; shift 2 ;;
     --gh-repo) GH_REPO="$2"; shift 2 ;;
     --execute) EXECUTE=1; shift ;;
-    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *) die "unknown arg: $1" ;;
   esac
 done
 
-for c in herdr git gh jq; do command -v "$c" >/dev/null || die "$c not on PATH"; done
-[ -n "$WS" ] || die "no workspace: pass --workspace or run inside herdr"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+MUX="$SCRIPT_DIR/../../_shared/agent-mux.sh"
+BACKEND="$(bash "$MUX" backend)" || die "not running inside herdr or Rex"
+for c in git gh jq; do command -v "$c" >/dev/null || die "$c not on PATH"; done
+[ -n "$WS" ] || WS="$(bash "$MUX" workspace)" || die "no workspace: pass --workspace"
+[ -n "$WS" ] || die "no workspace: pass --workspace"
+SELF="$(bash "$MUX" self 2>/dev/null || true)"
 
 BLOCKERS=()
 block() { BLOCKERS+=("$1"); }
 
 # --- resolve workspace -> worktree -> branch ---
-ws_json="$(herdr workspace get "$WS")" || die "herdr workspace get $WS failed"
-LABEL="$(jq -r '.result.workspace.label // ""' <<<"$ws_json")"
-WT="$(jq -r '.result.workspace.worktree.checkout_path // empty' <<<"$ws_json")"
-LINKED="$(jq -r '.result.workspace.worktree.is_linked_worktree // false' <<<"$ws_json")"
-REPO_ROOT="$(jq -r '.result.workspace.worktree.repo_root // empty' <<<"$ws_json")"
+if [ "$BACKEND" = herdr ]; then
+  ws_json="$(herdr workspace get "$WS")" || die "herdr workspace get $WS failed"
+  LABEL="$(jq -r '.result.workspace.label // ""' <<<"$ws_json")"
+  WT="$(jq -r '.result.workspace.worktree.checkout_path // empty' <<<"$ws_json")"
+  LINKED="$(jq -r '.result.workspace.worktree.is_linked_worktree // false' <<<"$ws_json")"
+  REPO_ROOT="$(jq -r '.result.workspace.worktree.repo_root // empty' <<<"$ws_json")"
+else
+  ws_json="$(rex session inspect "$WS" --json)" || die "rex session inspect $WS failed"
+  WS="$(jq -r '.session_id' <<<"$ws_json")"
+  LABEL="$(jq -r '.label // ""' <<<"$ws_json")"
+  WT="$(git -C "${WT_ARG:-$PWD}" rev-parse --show-toplevel 2>/dev/null)" \
+    || die "not a git checkout: ${WT_ARG:-$PWD} (pass --worktree)"
+  common="$(git -C "$WT" rev-parse --path-format=absolute --git-common-dir)"
+  gitdir="$(git -C "$WT" rev-parse --path-format=absolute --git-dir)"
+  LINKED=false; [ "$common" = "$gitdir" ] || LINKED=true
+  REPO_ROOT="$(dirname "$common")"
+fi
 [ -n "$WT" ] || die "workspace $WS has no worktree"
 [ "$LINKED" = true ] || die "workspace $WS is the main checkout ($WT); refusing"
 [ -d "$WT" ] || die "worktree path missing: $WT"
@@ -163,8 +183,8 @@ else
 fi
 
 # --- other agents in the workspace ---
-panes="$(herdr pane list --workspace "$WS")" || die "herdr pane list failed"
-busy="$(jq -r --arg self "${HERDR_PANE_ID:-}" '.result.panes[]
+panes="$(bash "$MUX" panes "$WS")" || die "listing panes failed"
+busy="$(jq -r --arg self "$SELF" '.[]
   | select(.pane_id != $self and (.agent_status == "working" or .agent_status == "blocked"))
   | "\(.pane_id) (\(.agent // "agent"): \(.agent_status))"' <<<"$panes")"
 while IFS= read -r p; do [ -z "$p" ] || block "agent busy in pane $p"; done <<<"$busy"
@@ -188,7 +208,7 @@ if [ -n "$BRANCH" ] && [ "$PR_STATE" != OPEN ]; then DELETE_BRANCH=1; fi
 ACTIONS=("git -C $REPO_ROOT worktree remove $WT")
 [ "$DELETE_BRANCH" = 0 ] || ACTIONS+=("git -C $REPO_ROOT update-ref -d refs/heads/$BRANCH $HEAD_SHA")
 ACTIONS+=("git -C $REPO_ROOT fetch --all --prune --quiet")
-ACTIONS+=("herdr workspace close $WS")
+if [ "$BACKEND" = herdr ]; then ACTIONS+=("herdr workspace close $WS"); else ACTIONS+=("rex kill $WS"); fi
 
 to_json() { if [ $# -eq 0 ]; then echo '[]'; else printf '%s\n' "$@" | jq -R . | jq -sc .; fi; }
 report() {
@@ -227,4 +247,4 @@ fi
 git -C "$REPO_ROOT" fetch --all --prune --quiet || echo "close-workspace: fetch --prune failed (ignored)" >&2
 # Report before closing: if this is our own workspace, closing ends this process.
 report closed
-herdr workspace close "$WS" >/dev/null
+bash "$MUX" close-workspace "$WS"

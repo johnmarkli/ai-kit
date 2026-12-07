@@ -18,13 +18,15 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ "${HERDR_ENV:-}" = 1 ]] || die "not running inside herdr"
-[[ -n "${HERDR_PANE_ID:-}" ]] || die "HERDR_PANE_ID is required"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+MUX="$SCRIPT_DIR/../../_shared/agent-mux.sh"
+BACKEND="$(bash "$MUX" backend)" || die "not running inside herdr or Rex"
+PARENT="$(bash "$MUX" self)" || die "cannot identify the current pane"
 [[ -n "${PI_SESSION_FILE:-}" && -r "$PI_SESSION_FILE" && -s "$PI_SESSION_FILE" ]] ||
   die "PI_SESSION_FILE must identify the current persistent pi session; never guess with --continue"
 [[ -s "$PROMPT_FILE" && -r "$PROMPT_FILE" ]] || die "readable --prompt-file is required"
 [[ -s "$CONTEXT_FILE" && -r "$CONTEXT_FILE" ]] || die "readable --context-file is required"
-for cmd in herdr pi jq run-agent; do
+for cmd in "$BACKEND" pi jq run-agent; do
   command -v "$cmd" >/dev/null || die "$cmd not on PATH"
 done
 models="$(pi --list-models gpt-6.2-sol)"
@@ -34,7 +36,6 @@ awk '$1 == "openai" && $2 == "gpt-6.2-sol" { found=1 } END { exit !found }' <<<"
 # Never fork a file that the parent can still append to during reviewer startup.
 # Keep snapshots private: they contain conversation history and runtime instructions.
 umask 077
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TEMP_ROOT="$(bash "$SCRIPT_DIR/private-temp-root.sh")"
 RUN_DIR="$(mktemp -d "$TEMP_ROOT/run.XXXXXXXX")"
 PANE=""
@@ -50,30 +51,29 @@ cp -- "$PI_SESSION_FILE" "$RUN_DIR/parent.jsonl"
 cp -- "$PROMPT_FILE" "$RUN_DIR/prompt.md"
 cp -- "$CONTEXT_FILE" "$RUN_DIR/context.md"
 
-split="$(herdr pane split --pane "$HERDR_PANE_ID" --direction right --cwd "$PWD" --no-focus)"
-PANE="$(jq -er '.result.pane.pane_id' <<<"$split")"
-# The pane label is the reviewer's identity for reuse (find-reviewer.sh): it survives
-# restarts inside the pane and disappears with it. It links back to this run dir.
-LABEL="review-and-plan ${RUN_DIR##*/run.}"
-herdr pane rename "$PANE" "$LABEL" >/dev/null
-jq -n --arg pane "$PANE" --arg parent "$HERDR_PANE_ID" --arg ws "${HERDR_WORKSPACE_ID:-}" \
-  --arg cwd "$PWD" --arg label "$LABEL" \
-  '{pane_id:$pane, parent_pane_id:$parent, workspace_id:$ws, cwd:$cwd, label:$label,
-    model:"openai/gpt-6.2-sol", created_at:(now | todate)}' > "$RUN_DIR/reviewer.json"
-# Herdr supports only right/down splits. Swap identities to put the reviewer left.
-herdr pane swap --source-pane "$HERDR_PANE_ID" --target-pane "$PANE" >/dev/null
 # run-agent's first -- introduces the prompt; the second introduces native flags.
 # Skip wrapper updates so startup doesn't change installed packages mid-review.
 CMD=(run-agent --profile indigo --agent pi --no-update -- "" --
   --fork "$RUN_DIR/parent.jsonl"
   --model openai/gpt-6.2-sol
   --append-system-prompt "$RUN_DIR/context.md")
-printf -v command '%q ' "${CMD[@]}"
-herdr pane run "$PANE" "$command" >/dev/null
+# Opens left of this pane without stealing focus; prints the pane id even if the
+# launch itself then fails, so the trap can report it.
+PANE="$(bash "$MUX" split-left --cwd "$PWD" -- "${CMD[@]}")"
+# The pane label is the reviewer's identity for reuse (find-reviewer.sh): it survives
+# restarts inside the pane and disappears with it. It links back to this run dir,
+# whose reviewer.json also records the cwd (Rex doesn't report a pane's cwd).
+LABEL="review-and-plan ${RUN_DIR##*/run.}"
+bash "$MUX" label "$PANE" "$LABEL"
+WS="$(bash "$MUX" workspace 2>/dev/null || true)"
+jq -n --arg pane "$PANE" --arg parent "$PARENT" --arg ws "$WS" --arg backend "$BACKEND" \
+  --arg cwd "$PWD" --arg label "$LABEL" \
+  '{pane_id:$pane, parent_pane_id:$parent, workspace_id:$ws, backend:$backend, cwd:$cwd,
+    label:$label, model:"openai/gpt-6.2-sol", created_at:(now | todate)}' > "$RUN_DIR/reviewer.json"
 
-# pane run acknowledges queuing, not agent readiness; the caller must check it.
-jq -n --arg pane "$PANE" --arg parent "$HERDR_PANE_ID" \
+# Launch acknowledges queuing, not agent readiness; the caller must check it.
+jq -n --arg pane "$PANE" --arg parent "$PARENT" --arg backend "$BACKEND" \
   --arg dir "$RUN_DIR" --arg cwd "$PWD" --arg label "$LABEL" \
-  '{pane_id:$pane, parent_pane_id:$parent, label:$label, agent:"pi", profile:"indigo", cwd:$cwd,
+  '{pane_id:$pane, parent_pane_id:$parent, backend:$backend, label:$label, agent:"pi", profile:"indigo", cwd:$cwd,
     launch_status:"queued", model:"openai/gpt-6.2-sol", run_dir:$dir,
     prompt_file:($dir + "/prompt.md")}'

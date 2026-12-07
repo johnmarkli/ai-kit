@@ -73,7 +73,7 @@ inquiry → pre-appointment (MRR + HOI) → appointment (exam) → post-appointm
 - When I say "skip local prefly" (or to stop a check): `kill -- -<recorded pid>` (the
   group) — nothing else.
 - No recorded PID: list with `pgrep -a -f prefly.sh`, drop your own process and its
-  ancestors (pi, the shell, herdr), and `kill` only explicit PIDs you've verified.
+  ancestors (pi, the shell, herdr/Rex), and `kill` only explicit PIDs you've verified.
 - **Never** `pkill -f`, `killall`, `kill 0`, `kill -- -$$`, or any name/pattern-based kill:
   patterns like `prefly` can match pi's own command line or other workspaces' runs and
   take down the current session.
@@ -88,7 +88,7 @@ inquiry → pre-appointment (MRR + HOI) → appointment (exam) → post-appointm
 4. Present the review plan with any CI failures folded into **Required fixes**, and wait
    for approval before fixing either (same rule as CI polling above). Approved fixes
    land as new commits.
-5. If review-and-plan can't run (not pi, not in herdr, no session file), say so and run
+5. If review-and-plan can't run (not pi, not in herdr or Rex, no session file), say so and run
    the `code-review` skill locally instead; don't block the PR on it.
 6. Never merge without explicit approval. When done, `/skill:close-workspace`.
 
