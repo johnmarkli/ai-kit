@@ -113,11 +113,13 @@ No fetch, branch or worktree is created. The new tab goes into the session of th
 previous tab (unless `--session` says otherwise), and the record moves to the new tab;
 one worktree has one task tab. A failed launch prints this command ready to run.
 
-If the previous tab is still open, `--resume` refuses: its agent might still be using the
-worktree. Check that tab (`bash "$MUX" panes <window>`, `read`), tell the user what's
-there, and only after they confirm the old agent is gone or may be stopped, re-run with
-`--close-old-tab`. That closes the old tab first, but still refuses if a pi there is
-working, waiting on a dialog, holding unsent text, or is on another host.
+`--resume` refuses while any process is still working in the worktree (the old agent, a
+shell, a dev server; it lists them). If that's the task's previous tab, check it
+(`bash "$MUX" panes <window>`, `read`), tell the user what's there, and only after they
+confirm the old agent is gone or may be stopped, re-run with `--close-old-tab`. That
+closes the old tab first (never if a pi there is working, in a dialog, holding unsent
+text, or on another host), then checks the worktree again. Task launches need the local
+Rex server.
 
 ## 4. Check startup
 ```bash

@@ -87,6 +87,11 @@ FAKE += r"""elif name == 'rex':
         print({'working': working, 'draft': draft, 'shell': shell}.get(state, idle), end='')
     elif a[:2] == ['do', 'com.superlogical.terminal.title']:
         print(json.dumps({'title': '\u03c0 - wt', 'owner': {'pid': int(os.environ['OWNER_PID'])}}))
+    elif a[:3] == ['block', 'call', 'process']:
+        root = cfg.get('rex_pane_roots', {}).get(argv[argv.index('-b') + 1])
+        if root is None:
+            sys.exit(1)
+        print(json.dumps({'child': {'pid': root, 'name': 'login'}}))
     elif a[:1] == ['kill'] or a[:2] == ['window', 'close']:
         if cfg.get('rex_kill_fails'):
             sys.exit(1)
@@ -441,6 +446,47 @@ class CloseWorkspaceTests(unittest.TestCase):
 
     def rex_calls(self):
         return [c for c in self.calls() if c[0] == "rex"]
+
+    def fake_lsof(self, procs):
+        # The OS view of who's working where: [[pid, ppid, command, cwd], ...].
+        lsof = self.bin / "lsof"
+        lsof.write_text("#!/usr/bin/env python3\n"
+                        f"for pid, ppid, cmd, cwd in {procs!r}:\n"
+                        "    print(f'p{pid}\\nR{ppid}\\nc{cmd}\\nfcwd\\nn{cwd}')\n")
+        lsof.chmod(0o755)
+
+    def test_rex_anything_else_working_in_the_worktree_blocks(self):
+        # Tab records can't see an agent in a moved tab or a dev server; the OS can.
+        self.use_rex()
+        wt = os.path.realpath(self.wt)
+        self.cfg["rex_pane_roots"] = {"block:self": 100, "block:peer": 200}
+        self.fake_lsof([[1, 0, "launchd", "/"],
+                        [100, 1, "login", "/"], [101, 100, "pi", wt],    # this tab's panes:
+                        [200, 1, "login", "/"], [201, 200, "zsh", wt],   # expected
+                        [300, 1, "login", "/"], [301, 300, "node", wt],  # an agent elsewhere
+                        [400, 1, "vite", wt + "/portal"]])               # a dev server
+        r, out = self.run_rex("--execute")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        blockers = " ".join(out["blockers"])
+        self.assertIn("process 301 (node) is working in the worktree", blockers)
+        self.assertIn("process 400 (vite)", blockers)
+        self.assertNotIn("process 101", blockers)
+        self.assertNotIn("process 201", blockers)
+        self.assert_rex_untouched()
+        # Once they're gone, the close goes ahead.
+        self.fake_lsof([[1, 0, "launchd", "/"], [100, 1, "login", "/"], [101, 100, "pi", wt]])
+        r, out = self.run_rex("--execute")
+        self.assertEqual((r.returncode, out["status"]), (0, "closed"), r.stderr)
+
+    def test_rex_pane_whose_processes_cant_be_read_blocks(self):
+        # No process tree for a tab pane: its shell in the worktree isn't excused.
+        self.use_rex()
+        wt = os.path.realpath(self.wt)
+        self.cfg["rex_pane_roots"] = {"block:self": 100}  # block:peer unknown
+        self.fake_lsof([[1, 0, "launchd", "/"], [200, 1, "login", "/"], [201, 200, "zsh", wt]])
+        r, out = self.run_rex("--execute")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("process 201 (zsh)", " ".join(out["blockers"]))
 
     def assert_rex_untouched(self):
         self.assertTrue(self.wt.exists())

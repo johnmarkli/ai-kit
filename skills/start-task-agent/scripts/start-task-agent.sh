@@ -15,8 +15,8 @@
 # tab is recorded with its worktree, so close-workspace can close it (never the session).
 # --resume (Rex only) relaunches an existing task worktree (after a crash, or a closed
 # tab) in a new tab, by default in the session of its previous tab, and moves its record
-# there. It refuses while the previous tab is still open; --close-old-tab (only after the
-# user confirms) closes it first, unless a pi there is busy or holds unsent text.
+# there. It refuses while any process still works in the worktree; --close-old-tab (only
+# after the user confirms) first closes the previous tab, unless a pi there is busy.
 #
 # Prints a JSON summary (workspace, window, pane, worktree path, branch) on success.
 set -euo pipefail
@@ -102,23 +102,22 @@ if [ -n "$SESSION" ]; then
 fi
 [ -z "$CLOSE_OLD" ] || [ -n "$RESUME" ] || die "--close-old-tab only goes with --resume"
 if [ -n "$RESUME" ] && prev="$(bash "$MUX" session-record --worktree "$WT_PATH" 2>/dev/null)"; then
-  # The task's previous tab: while it's open its agent may still use the worktree, so
-  # don't start a second one next to it. Default session: where that tab is (or was).
+  # The task's previous tab: the default session for the new one (where that tab is, or
+  # was), and the tab --close-old-tab closes. Whether the worktree is still in use is
+  # decided from its processes just before launch, not from this record.
   old="$(jq -r '.window_id' <<<"$prev")" rc=0
   # A close-workspace is under way for this task: don't race it.
   [ "$(jq -r '.closing // false' <<<"$prev")" != true ] ||
     die "the task's tab $old is being closed by close-workspace; finish that first (re-run it). Nothing changed"
   old_session="$(bash "$MUX" tab-session "$old" 2>/dev/null)" || rc=$?
-  case $rc in
-    0) [ "$old" != "$(bash "$MUX" tab 2>/dev/null || true)" ] ||
-         die "the task's previous tab $old is this tab; run --resume from another tab"
-       [ -n "$CLOSE_OLD" ] ||
-         die "the task's previous tab $old (session $old_session) is still open. Confirm with the user that its agent is gone or may be stopped, then add --close-old-tab"
-       OLD_TAB="$old" ;;
-    1) old_session="$(rex session inspect "$(jq -r '.session_id' <<<"$prev")" --json 2>/dev/null |
-                      jq -er '.session_id')" || old_session="" ;;
-    *) die "can't list Rex tabs to check whether the previous tab $old is still open; nothing changed" ;;
-  esac
+  if [ "$rc" = 0 ]; then
+    [ "$old" != "$(bash "$MUX" tab 2>/dev/null || true)" ] ||
+      die "the task's previous tab $old is this tab; run --resume from another tab"
+    OLD_TAB="$old"
+  else
+    old_session="$(rex session inspect "$(jq -r '.session_id' <<<"$prev")" --json 2>/dev/null |
+                   jq -er '.session_id')" || old_session=""
+  fi
   [ -n "$SESSION_ID" ] || SESSION_ID="$old_session"
 fi
 
@@ -170,7 +169,7 @@ if [ "$DRY_RUN" = 1 ]; then
     echo "create:  herdr worktree create --cwd $REPO --branch $BRANCH --base $BASE --label \"$LABEL\" $FOCUS"
   elif [ -n "$RESUME" ]; then
     echo "resume:  $WT_PATH on $BRANCH"
-    [ -z "$OLD_TAB" ] || echo "close:   previous tab $OLD_TAB"
+    [ -z "$OLD_TAB" ] || [ -z "$CLOSE_OLD" ] || echo "close:   previous tab $OLD_TAB"
   else
     echo "create:  git -C $REPO worktree add -b $BRANCH $WT_PATH $BASE"
     if [ -n "$SESSION_ID" ]; then
@@ -197,14 +196,21 @@ if [ "$BACKEND" = herdr ]; then
   sleep 2
   herdr pane run "$pane_id" "$AGENT_CMD" >/dev/null
 else
-  if [ -n "$OLD_TAB" ]; then
-    # The user confirmed the old agent is gone, but never stop a pi that's visibly
-    # working, waiting on a dialog, holding unsent text, or can't be verified.
-    old_panes="$(bash "$MUX" panes "$OLD_TAB")" || die "couldn't inspect the previous tab $OLD_TAB"
-    busy="$(jq -r '.[] | select(.state == "working" or .state == "blocked" or .state == "draft"
-                               or .state == "remote") | "\(.pane_id) (\(.state))"' <<<"$old_panes")"
-    [ -z "$busy" ] || die "previous tab $OLD_TAB has a pi that's busy or holds unsent text: $busy; nothing changed"
-    bash "$MUX" close-workspace "$OLD_TAB" || die "couldn't close the previous tab $OLD_TAB; nothing changed"
+  if [ -n "$RESUME" ]; then
+    # Never start a second agent in a worktree something is still working in (the old
+    # agent, a shell, a dev server; in any tab or terminal). With --close-old-tab (after
+    # the user confirmed), close the task's previous tab first; it refuses busy pis.
+    if [ -n "$CLOSE_OLD" ] && [ -n "$OLD_TAB" ]; then
+      bash "$MUX" retire-tab "$OLD_TAB" || die "couldn't close the previous tab $OLD_TAB; nothing changed"
+    fi
+    users="$(bash "$MUX" worktree-users "$WT_PATH" --self $$ --tree $$)" ||
+      die "couldn't check what's working in $WT_PATH; nothing changed"
+    if [ "$users" != "[]" ]; then
+      hint="stop or close them first"
+      [ -z "$OLD_TAB" ] || [ -n "$CLOSE_OLD" ] ||
+        hint="if they're the old agent's tab $OLD_TAB, confirm with the user, then add --close-old-tab"
+      die "$WT_PATH is still in use by: $(jq -r 'map("\(.pid) \(.command)") | join(", ")' <<<"$users"); $hint. Nothing started"
+    fi
   fi
   if [ -z "$RESUME" ]; then
     [ ! -e "$WT_PATH" ] || die "worktree path already exists: $WT_PATH"

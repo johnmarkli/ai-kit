@@ -86,6 +86,13 @@ elif name == 'herdr':
         sys.exit(3)
 """
 
+# lsof -FpRcn for PROCS ([[pid, ppid, command, cwd], ...] as JSON in env).
+FAKE_LSOF = r"""#!/usr/bin/env python3
+import json, os
+for pid, ppid, cmd, cwd in json.loads(os.environ.get("PROCS", "[]")):
+    print(f"p{pid}\nR{ppid}\nc{cmd}\nfcwd\nn{cwd}")
+"""
+
 BORDER = "─" * 32
 FOOTER = "~/repo (main)\n↑1 ↓2 R3 W4  model\n🔌 MCP: 2 servers enabled\n"
 IDLE_UI = f"{BORDER}\n\n{BORDER}\n{FOOTER}"
@@ -110,6 +117,8 @@ class AgentMuxTests(unittest.TestCase):
         for name in ("rex", "herdr"):
             (bin_dir / name).write_text(FAKE)
             (bin_dir / name).chmod(0o755)
+        (bin_dir / "lsof").write_text(FAKE_LSOF)
+        (bin_dir / "lsof").chmod(0o755)
         self.log = self.root / "calls.jsonl"
         self.screen = self.root / "screen.txt"
         self.screen.write_text(IDLE_UI)
@@ -420,7 +429,6 @@ class AgentMuxTests(unittest.TestCase):
                 rec = json.loads(self.mux("session-record", win).stdout)
                 self.assertEqual((rec["session_id"], rec["window_id"], rec["worktree"]),
                                  (sid, win, os.path.realpath(wt)))
-                self.assertIn("pane_id", rec)
 
     def test_rex_new_session_names_its_first_tab(self):
         self.mux("new-session", "--label", "GET-1 demo", "--", "true")
@@ -444,11 +452,11 @@ class AgentMuxTests(unittest.TestCase):
         self.assertTrue(marker.exists())
 
     def test_rex_refused_record_means_the_command_never_runs(self):
-        # C1: a second tab on a worktree whose recorded tab (and pane) is still open.
+        # C1: e.g. a relaunch while close-workspace is closing the worktree's tab.
         self.env["XDG_STATE_HOME"] = str(self.root / "state")
         wt, marker = self.git_worktree(), self.root / "ran"
-        self.mux("register-session", "session:s1", str(wt), "--window", "window:old",
-                 "--pane", "block:old")
+        self.mux("register-session", "session:s1", str(wt), "--window", "window:old")
+        self.mux("register-session", "window:old", "--closing")
         r = self.mux("new-tab", "--session", "x", "--label", "L", "--worktree", str(wt),
                      "--", "touch", str(marker))
         self.assertNotEqual(r.returncode, 0)
@@ -458,6 +466,15 @@ class AgentMuxTests(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertIn("not started", run.stderr)
         self.assertEqual(self.mux("session-record", "window:old").returncode, 0)
+
+    def test_rex_task_launch_needs_the_local_server(self):
+        # C8: the gate and the worktree-in-use checks only see this machine.
+        wt = self.git_worktree()
+        r = self.mux("new-tab", "--session", "x", "--label", "L", "--worktree", str(wt),
+                     "--", "true", env={"REX_ENDPOINT": "ssh://j@work"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("need the local Rex server", r.stderr)
+        self.assertFalse(any(c[:3] == ["rex", "window", "new"] for c in self.calls()))
 
     def test_rex_launch_refuses_a_bad_worktree_before_opening_a_tab(self):
         r = self.mux("new-tab", "--session", "x", "--label", "L",
@@ -582,49 +599,53 @@ class AgentMuxTests(unittest.TestCase):
                          "session:s2")
         self.assertEqual(self.mux("session-record", "window:b").returncode, 0)  # untouched
 
-    def test_rex_takeover_needs_the_old_agent_pane_gone(self):
-        # C6: the pane lookup is one call that survives tab moves, unlike the tab scan.
-        self.env["XDG_STATE_HOME"] = str(self.root / "state")
-        wt = self.git_worktree()
-        self.mux("register-session", "session:s1", str(wt), "--window", "window:old",
-                 "--pane", "block:old")
-        # The tab is missing from every listing (e.g. moved mid-scan), but its pane lives.
-        r = self.mux("register-session", "session:s1", str(wt), "--window", "window:new")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("agent pane block:old is still open", r.stderr)
-        # Any lookup error other than "not found" means "can't tell".
-        r = self.mux("register-session", "session:s1", str(wt), "--window", "window:new",
-                     env={"BLOCK_INSPECT_FAIL": "1"})
-        self.assertIn("can't tell whether tab window:old", r.stderr)
-        self.assertEqual(self.mux("session-record", "window:old").returncode, 0)
-        # Pane gone and tab absent: the new tab takes over.
-        r = self.mux("register-session", "session:s1", str(wt), "--window", "window:new",
-                     env={"GONE_BLOCKS": "block:old"})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotEqual(self.mux("session-record", "window:old").returncode, 0)
-
-    def test_rex_record_never_moves_away_from_an_open_tab(self):
-        # C1: the old tab's agent may still use the worktree; only a gone tab is replaced.
+    def test_rex_record_moves_to_a_relaunched_tab_but_not_mid_close(self):
+        # Records only say which tab to close; in-use safety comes from worktree-users.
         self.env["XDG_STATE_HOME"] = str(self.root / "state")
         wt = self.git_worktree()
         self.mux("register-session", "session:s1", str(wt), "--window", "window:old")
-        self.env.update(REX_SESSIONS="session:s1",
-                        REX_WINDOWS=json.dumps({"session:s1": ["window:old"]}))
         r = self.mux("register-session", "session:s1", str(wt), "--window", "window:new")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("window:old, which is still open", r.stderr)
-        self.assertEqual(self.mux("session-record", "window:old").returncode, 0)
-        self.assertNotEqual(self.mux("session-record", "window:new").returncode, 0)
-        # Can't tell (a session's tabs can't be listed): refuse too.
-        self.env["REX_SESSIONS"] = "session:s1,session:s2"
-        r = self.mux("register-session", "session:s1", str(wt), "--window", "window:new")
-        self.assertIn("can't list Rex tabs", r.stderr)
-        # A close in progress keeps its record.
-        self.env["REX_SESSIONS"] = "session:s1"
-        self.env["REX_WINDOWS"] = json.dumps({"session:s1": []})
-        self.mux("register-session", "window:old", "--closing")
-        r = self.mux("register-session", "session:s1", str(wt), "--window", "window:new")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotEqual(self.mux("session-record", "window:old").returncode, 0)
+        self.mux("register-session", "window:new", "--closing")
+        r = self.mux("register-session", "session:s1", str(wt), "--window", "window:newer")
         self.assertIn("is being closed", r.stderr)
+        self.assertEqual(self.mux("session-record", "window:new").returncode, 0)
+
+    def test_worktree_users_reads_the_os_not_tabs(self):
+        wt = self.git_worktree()
+        real = os.path.realpath(wt)
+        procs = [[1, 0, "launchd", "/"],
+                 [10, 1, "login", "/"], [11, 10, "zsh", real], [12, 11, "node", real + "/src"],
+                 [20, 1, "login", "/"], [21, 20, "pi", real], [22, 21, "bash", real],
+                 [30, 1, "vite", real], [40, 1, "zsh", real + "-other"]]
+        def users(*extra):
+            r = self.mux("worktree-users", str(wt), *extra, env={"PROCS": json.dumps(procs)})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return [u["pid"] for u in json.loads(r.stdout)]
+        # Inside the worktree only (not a sibling path sharing its prefix).
+        self.assertEqual(users(), [11, 12, 21, 22, 30])
+        # --tree skips a pane's whole process tree; --self skips the caller's ancestors.
+        self.assertEqual(users("--tree", "10"), [21, 22, 30])
+        self.assertEqual(users("--tree", "10", "--self", "22", "--tree", "22"), [30])
+
+    def test_rex_retire_tab_closes_only_an_idle_tab_not_being_closed(self):
+        # C7: checked and closed under the records lock close-workspace uses.
+        self.env["XDG_STATE_HOME"] = str(self.root / "state")
+        self.other_session_tab()
+        wt = self.git_worktree()
+        self.mux("register-session", "session:shared", str(wt), "--window", "window:w1")
+        self.screen.write_text(WORKING_LOADER_UI)
+        r = self.mux("retire-tab", "window:w1")
+        self.assertIn("busy or holds unsent text", r.stderr)
+        self.screen.write_text(IDLE_UI)
+        self.mux("register-session", "window:w1", "--closing")
+        r = self.mux("retire-tab", "window:w1")
+        self.assertIn("being closed by close-workspace", r.stderr)
+        self.assertFalse(any(c[1:3] == ["window", "close"] for c in self.calls()))
+        self.mux("unregister-session", "window:w1")
+        self.assertEqual(self.mux("retire-tab", "window:w1").returncode, 0)
+        self.assertIn(["rex", "window", "close", "-s", "session:shared", "window:w1"], self.calls())
 
     def test_rex_failed_record_write_keeps_the_old_binding(self):
         # C2: stage and publish the new record before dropping the old one.

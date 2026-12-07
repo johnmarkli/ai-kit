@@ -296,6 +296,24 @@ fi
 # --- other agents in the workspace ---
 check_panes
 
+# --- anything else still working in the worktree (Rex) ---
+# Tab records only say which tab to close; what's actually using the worktree comes
+# from the OS: any process whose cwd is inside it (an agent in another or moved tab, a
+# dev server, an editor). Expected: this agent and the panes of the tab being closed
+# (checked above). Exclude those process trees; everything else blocks.
+check_worktree_users() {
+  local trees=(--tree $$) b root users
+  for b in $(jq -r '.[].pane_id' <<<"$panes"); do
+    root="$(rex block call -s "$b" -b "$b" process 2>/dev/null | jq -r '.child.pid // empty' 2>/dev/null)" || root=""
+    [ -z "$root" ] || trees+=(--tree "$root")
+  done
+  users="$(bash "$MUX" worktree-users "$WT" --self $$ "${trees[@]}")" ||
+    { block "couldn't check which processes are working in $WT"; return; }
+  while IFS= read -r u; do [ -z "$u" ] || block "process $u is working in the worktree (outside this tab); stop it first"; done \
+    < <(jq -r '.[] | "\(.pid) (\(.command))"' <<<"$users")
+}
+[ "$BACKEND" != rex ] || check_worktree_users
+
 # --- planned actions ---
 # Temp dirs (/tmp/<branch>, /tmp/<branch-with-dashes>) can be shared across repos and
 # branches, so they're never deleted automatically; list them for the user.

@@ -28,9 +28,6 @@ file. Your job is the judgment checks the script can't see, and the report.
   inside that tab. Show the user the tab, worktree and branch; only after they confirm
   the pair, run the printed `bash "$MUX" register-session <session> <worktree> --window
   <tab>` and re-run the checks. Never guess a worktree for a tab you aren't running in.
-  If you know the tab's agent pane, append `--pane <block>`: records with a pane are
-  protected against a later takeover even if the tab moves sessions; without one, only
-  the (non-atomic) tab scan guards it.
 - A tab closed by hand leaves its record behind (harmless); remove it with
   `bash "$MUX" unregister-session window:…` if the user wants it tidied.
 - **Rex** can't see what a non-pi pane is running, so any other pane that isn't pi with
@@ -53,6 +50,9 @@ Use `--gh-repo IndigoIO/project-indigo` for indigo. Exit 3 = blocked; JSON lists
 - open PR with failing/cancelled or still-running CI, or unresolved review threads
 - an open PR with no CI checks reported, or over 100 review threads (can't verify)
 - an agent in another pane of the workspace that's `working` or `blocked`
+- **Rex:** any process working in the worktree (its cwd is inside it) outside this tab
+  and this agent: an agent in another or moved tab, a dev server, an editor. Read from
+  the OS in one snapshot, so tab records or tab moves can't hide it.
 
 An open PR with green CI, resolved threads, and nothing local is **not** a blocker,
 but the local branch is kept until the PR closes (easy to resume). `notes` in the JSON

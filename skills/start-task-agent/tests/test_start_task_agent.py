@@ -55,6 +55,16 @@ elif a[:2] == ["block", "inspect"]:
 """
 
 
+# lsof -FpRcn listing PROCS ([[pid, ppid, command, cwd], ...] JSON); none once the fake
+# rex has closed a tab (the old agent went with it).
+FAKE_LSOF = r"""#!/usr/bin/env python3
+import json, os
+if not os.path.exists(os.environ["REX_LOG"] + ".closed"):
+    for pid, ppid, cmd, cwd in json.loads(os.environ.get("PROCS", "[]")):
+        print(f"p{pid}\nR{ppid}\nc{cmd}\nfcwd\nn{cwd}")
+"""
+
+
 def git(*args, cwd):
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
 
@@ -79,7 +89,8 @@ class StartTaskAgentRexTests(unittest.TestCase):
             'if sys.argv[1:] == ["--list-profiles"]: print("default"); sys.exit()\n'
             'json.dump(sys.argv[1:], open(os.environ["AGENT_LOG"], "w"))\n')
         (bin_dir / "rex").write_text(FAKE_REX)
-        for name in ("run-agent", "rex"):
+        (bin_dir / "lsof").write_text(FAKE_LSOF)
+        for name in ("run-agent", "rex", "lsof"):
             (bin_dir / name).chmod(0o755)
         self.prompt = root / "prompt.md"
         self.prompt.write_text("do the thing\nsecond line with 'quotes' and $HOME\n")
@@ -222,27 +233,27 @@ class StartTaskAgentRexTests(unittest.TestCase):
         self.assertEqual(self.record("window:w2")["session_id"], "session:shared")
         self.assertEqual(json.loads(result.stdout)["window_id"], "window:w2")
 
-    def test_resume_refuses_while_the_old_tab_is_open(self):
-        # C1: its agent may still use the worktree; resume only after closing it.
+    def test_resume_refuses_while_the_worktree_is_in_use(self):
+        # The old agent (in its tab, even if that tab moved) still works in the worktree.
         self.env["REX_OK"] = "1"
         self.run_script("--session", "session:shared")
-        # The old tab now lives in session:other (moved); it's still open.
         self.env["REX_WINDOWS"] = json.dumps({"session:shared": [], "session:other": ["window:w1"]})
         self.env["REX_NEW_WINDOW"] = "window:w2"
+        self.env["PROCS"] = json.dumps([[1, 0, "launchd", "/"], [500, 1, "pi", os.path.realpath(self.wt)]])
+        Path(self.env["REX_LOG"]).unlink()
         result = self.run_script("--resume", str(self.wt), new=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("window:w1 (session session:other) is still open", result.stderr)
-        self.assertIn("--close-old-tab", result.stderr)
-        self.assertIsNotNone(self.record("window:w1"))
+        self.assertIn("still in use by: 500 pi", result.stderr)
+        self.assertIn("old agent's tab window:w1", result.stderr)
+        self.assertFalse(any(c[:2] in (["window", "new"], ["window", "close"]) for c in self.rex_calls()))
         # A busy pi there is never stopped, even with --close-old-tab.
         self.env.update(OLD_TAB_PI="working", OWNER_PID=str(os.getpid()))
         result = self.run_script("--resume", str(self.wt), "--close-old-tab", new=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("busy or holds unsent text", result.stderr)
         self.assertFalse(any(c[:2] == ["window", "close"] for c in self.rex_calls()))
-        # An idle (or crashed) agent's tab is closed, then the new tab takes over.
+        # An idle (or crashed) agent's tab is closed, the worktree is free, the new tab starts.
         self.env["OLD_TAB_PI"] = "idle"
-        # The fake can't really close tabs: after "close", report w1 gone.
         rex = Path(self.env["PATH"].split(":")[0]) / "rex"
         rex.write_text(rex.read_text().replace(
             'wins = json.loads(os.environ.get("REX_WINDOWS", "{}"))',
@@ -257,6 +268,16 @@ class StartTaskAgentRexTests(unittest.TestCase):
         self.assertEqual(new[2:5], ["GET-1 demo", "-s", "session:other"])
         self.assertIsNone(self.record("window:w1"))
         self.assertEqual(self.record("window:w2")["session_id"], "session:other")
+
+    def test_resume_refuses_while_something_else_uses_the_worktree(self):
+        # A dev server (or anything) in the worktree blocks even with no old tab open.
+        self.env["REX_OK"] = "1"
+        self.run_script("--session", "session:shared")
+        self.env["REX_WINDOWS"] = json.dumps({"session:shared": []})
+        self.env["PROCS"] = json.dumps([[1, 0, "launchd", "/"], [600, 1, "vite", os.path.realpath(self.wt)]])
+        result = self.run_script("--resume", str(self.wt), "--close-old-tab", new=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("still in use by: 600 vite; stop or close them first", result.stderr)
 
     def test_resume_refuses_non_task_checkouts(self):
         self.env["REX_OK"] = "1"
