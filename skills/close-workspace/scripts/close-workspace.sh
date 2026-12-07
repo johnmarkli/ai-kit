@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
-# close-workspace — check a herdr worktree workspace (or Rex session) for outstanding
+# close-workspace — check a herdr worktree workspace (or Rex task tab) for outstanding
 # work; if none, remove the worktree and local branch (kept while the PR is open), then
-# close the workspace / end the Rex session. Temp dirs are listed, not deleted.
+# close the workspace / Rex tab. Temp dirs are listed, not deleted.
 #
 # Usage:
 #   close-workspace.sh [--workspace <id>] [--worktree <path>] [--gh-repo <owner/name>] [--execute]
 #
-# herdr knows each workspace's worktree. Rex doesn't, so start-task-agent records it
-# per session; under Rex this refuses sessions without that record, and a --worktree
-# that disagrees with it. A task started as a tab in a shared Rex session is recorded
-# by its window id: pass that (window:…) as --workspace, and only the tab is closed.
-# Without --workspace, Rex uses the current tab if it has a record, else the session.
+# herdr knows each workspace's worktree. Rex doesn't, so task launches record it per
+# tab (window id). Under Rex only tabs are closed, never sessions: --workspace must be
+# a window:… id, default the current tab. Unrecorded tabs are refused with the command
+# to record them, and so is a --worktree that disagrees with the record.
 # Without --execute it only checks and prints the plan (always safe).
 # Prints JSON: workspace, worktree, branch, pr, blockers[], actions[], status.
 # Exit codes: 0 ok (checked or closed), 3 blocked (nothing changed), 1 error.
@@ -31,14 +30,14 @@ keepers() {
     p ~ ENVIRON["CW_ENV_RE"] || !(p ~ ENVIRON["CW_TOOL_RE"] || p ~ ENVIRON["CW_BUILD_RE"])'
 }
 
-WS="" WT_ARG="" GH_REPO="" EXECUTE=0 KIND="" CLOSE_ACTION=""
+WS="" WT_ARG="" GH_REPO="" EXECUTE=0 CLOSE_ACTION=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --workspace) WS="$2"; shift 2 ;;
     --worktree) WT_ARG="$2"; shift 2 ;;
     --gh-repo) GH_REPO="$2"; shift 2 ;;
     --execute) EXECUTE=1; shift ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
     *) die "unknown arg: $1" ;;
   esac
 done
@@ -47,9 +46,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 MUX="$SCRIPT_DIR/../../_shared/agent-mux.sh"
 BACKEND="$(bash "$MUX" backend)" || die "not running inside herdr or Rex"
 for c in git gh jq; do command -v "$c" >/dev/null || die "$c not on PATH"; done
-if [ -z "$WS" ] && [ "$BACKEND" = rex ]; then
-  tab="$(bash "$MUX" tab 2>/dev/null || true)"
-  if [ -n "$tab" ] && bash "$MUX" session-record "$tab" >/dev/null 2>&1; then WS="$tab"; fi
+if [ "$BACKEND" = rex ]; then
+  [ -n "$WS" ] || WS="$(bash "$MUX" tab)" || die "can't identify the current Rex tab: pass --workspace window:…"
+  case "$WS" in
+    window:*) ;;
+    *) die "Rex sessions are never closed; pass the task's tab as --workspace window:… (see 'rex window ls -s <session>')" ;;
+  esac
 fi
 [ -n "$WS" ] || WS="$(bash "$MUX" workspace)" || die "no workspace: pass --workspace"
 [ -n "$WS" ] || die "no workspace: pass --workspace"
@@ -83,26 +85,20 @@ check_panes() {
       | "\(.pane_id) (\(.agent // "agent"): \(.agent_status))"' <<<"$panes")"
   fi
   while IFS= read -r p; do [ -z "$p" ] || block "agent busy in pane $p"; done <<<"$busy"
-  # Ending a whole session would also close task tabs other agents started in it.
-  if [ "$BACKEND" = rex ] && [ "$KIND" = session ]; then
-    tabs="$(bash "$MUX" tab-records "$WS")" || die "listing task tabs failed"
-    while IFS= read -r t; do [ -z "$t" ] || block "task tab $t lives in this session; close it first"; done \
-      < <(jq -r '.[] | "\(.window_id) (\(.branch))"' <<<"$tabs")
-  fi
 }
 
-# Rex: end the session (or close the tab) and drop its record. Our own session/tab ends
-# this process, so report first and keep the record (marked closing) until then; for
-# another one, end it first so a failure leaves a record that a re-run can finish.
+# Rex: close the tab and drop its record. Our own tab ends this process, so report
+# first and keep the record (marked closing) until then; for another tab, close it
+# first so a failure leaves a record that a re-run can finish.
 end_rex_session() {
   if [ "$WS" = "$MY_WS" ]; then
-    # Not "closed" yet: if ending fails, this process survives and exits non-zero.
+    # Not "closed" yet: if closing fails, this process survives and exits non-zero.
     report closing
     bash "$MUX" close-workspace "$WS" \
-      || die "couldn't end Rex $KIND $WS; its record is kept, re-run to finish closing"
+      || die "couldn't close Rex tab $WS; its record is kept, re-run to finish closing"
   else
     bash "$MUX" close-workspace "$WS" \
-      || die "couldn't end Rex $KIND $WS; worktree already removed, record kept: re-run to finish closing"
+      || die "couldn't close Rex tab $WS; worktree already removed, record kept: re-run to finish closing"
     bash "$MUX" unregister-session "$WS"
     report closed
   fi
@@ -116,28 +112,32 @@ if [ "$BACKEND" = herdr ]; then
   LINKED="$(jq -r '.result.workspace.worktree.is_linked_worktree // false' <<<"$ws_json")"
   REPO_ROOT="$(jq -r '.result.workspace.worktree.repo_root // empty' <<<"$ws_json")"
 else
-  case "$WS" in
-    window:*)
-      KIND=tab CLOSE_ACTION="rex window close $WS"
-      # Rex resolves a bare window id only within the caller's session.
-      tab_session="$(bash "$MUX" tab-session "$WS")" || die "no Rex tab $WS in any session"
-      ws_json="$(rex window inspect -s "$tab_session" "$WS" --json)" || die "rex window inspect $WS failed"
-      MY_WS="$(bash "$MUX" tab 2>/dev/null || true)" ;;
-    *)
-      KIND=session
-      ws_json="$(rex session inspect "$WS" --json)" || die "rex session inspect $WS failed"
-      WS="$(jq -r '.session_id' <<<"$ws_json")"
-      CLOSE_ACTION="rex kill $WS"
-      MY_WS="$(bash "$MUX" workspace 2>/dev/null || true)" ;;
-  esac
+  CLOSE_ACTION="rex window close $WS"
+  # Rex resolves a bare window id only within the caller's session.
+  tab_session="$(bash "$MUX" tab-session "$WS")" || die "no Rex tab $WS in any session"
+  ws_json="$(rex window inspect -s "$tab_session" "$WS" --json)" || die "rex window inspect $WS failed"
+  MY_WS="$(bash "$MUX" tab 2>/dev/null || true)"
   LABEL="$(jq -r '.label // ""' <<<"$ws_json")"
-  # The session/tab -> worktree pair must come from start-task-agent's record, never
-  # from whatever directory the caller happens to be in.
-  REC="$(bash "$MUX" session-record "$WS" 2>/dev/null)" \
-    || die "Rex $KIND $WS has no recorded worktree (not created by start-task-agent; a task tab is closed by its window:… id); close it by hand"
+  # The tab -> worktree pair must come from the launch record, never from whatever
+  # directory the caller happens to be in. For an unrecorded tab (opened by hand),
+  # suggest the caller's own task worktree, but only the user may confirm the pair.
+  if ! REC="$(bash "$MUX" session-record "$WS" 2>/dev/null)"; then
+    cand="<worktree>"
+    if [ "$WS" = "$MY_WS" ] && top="$(git rev-parse --show-toplevel 2>/dev/null)" &&
+       [ "$(git -C "$top" rev-parse --path-format=absolute --git-common-dir)" != \
+         "$(git -C "$top" rev-parse --path-format=absolute --git-dir)" ]; then
+      case "$(git -C "$top" symbolic-ref --short -q HEAD || true)" in
+        ""|main|master) ;;
+        *) cand="$(cd "$top" && pwd -P)" ;;
+      esac
+    fi
+    die "Rex tab $WS (\"$LABEL\") has no recorded worktree: it wasn't opened by start-task-agent.
+Nothing changed. If $cand is this task's worktree, confirm with the user, then record it and re-run:
+  bash $MUX register-session $tab_session $cand --window $WS"
+  fi
   WT="$(jq -r '.worktree // ""' <<<"$REC")"
   REC_BRANCH="$(jq -r '.branch // ""' <<<"$REC")"
-  [ -n "$WT" ] && [ -n "$REC_BRANCH" ] || die "incomplete record for $WS; close it by hand"
+  [ -n "$WT" ] && [ -n "$REC_BRANCH" ] || die "incomplete record for $WS; nothing changed"
   # An explicit --worktree must name the recorded checkout, also when resuming a close
   # whose worktree is already gone (then resolve its parent, which still exists).
   if [ -n "$WT_ARG" ]; then
@@ -148,9 +148,9 @@ else
       given="$(cd "$(dirname "$given")" 2>/dev/null && pwd -P)/$(basename "$given")" || given="${WT_ARG%/}"
     fi
     [ "$given" = "$WT" ] \
-      || die "--worktree $WT_ARG doesn't match session $WS's recorded worktree $WT; nothing changed"
+      || die "--worktree $WT_ARG doesn't match tab $WS's recorded worktree $WT; nothing changed"
   fi
-  # An earlier --execute removed the worktree but couldn't end the session: finish it.
+  # An earlier --execute removed the worktree but couldn't close the tab: finish it.
   if [ "$(jq -r '.closing // false' <<<"$REC")" = true ] && [ ! -e "$WT" ]; then
     BRANCH="$REC_BRANCH" HEAD_SHA="" PR_JSON=null
     ACTIONS=("$CLOSE_ACTION") NOTES=("worktree $WT was already removed by an earlier close")
@@ -175,9 +175,9 @@ fi
 
 BRANCH="$(git -C "$WT" symbolic-ref --short -q HEAD || true)"
 case "$BRANCH" in main|master) die "worktree is on $BRANCH; refusing" ;; esac
-# A checkout recreated at the recorded path for other work isn't this session's.
+# A checkout recreated at the recorded path for other work isn't this tab's.
 if [ "$BACKEND" = rex ] && [ "$BRANCH" != "$REC_BRANCH" ]; then
-  die "worktree $WT is on ${BRANCH:-a detached HEAD}, but $KIND $WS was recorded for $REC_BRANCH; nothing changed"
+  die "worktree $WT is on ${BRANCH:-a detached HEAD}, but tab $WS was recorded for $REC_BRANCH; nothing changed"
 fi
 HEAD_SHA="$(git -C "$WT" rev-parse HEAD)"
 

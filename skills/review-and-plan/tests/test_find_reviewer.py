@@ -44,6 +44,10 @@ elif args[:2] == ['do', 'com.superlogical.terminal.title']:
     print(json.dumps({'title': title, 'owner': {'pid': int(os.environ['OWNER_PID'])}}))
 elif args[:2] == ['session', 'inspect']:
     print(json.dumps({'session_id': 'session:s1'}))
+elif args[:1] == ['whoami']:  # a local server; every pane runs on its host
+    print(json.dumps({'endpoint': 'unix:///tmp/rex.sock', 'host_id': 'host:local'}))
+elif args[:2] == ['block', 'inspect']:
+    print(json.dumps({'block': {'host_id': 'host:local'}}))
 else:
     sys.exit(2)
 """

@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
-# start-task-agent — new git worktree + herdr workspace (or Rex session) + `run-agent`
+# start-task-agent — new git worktree + herdr workspace (or Rex tab) + `run-agent`
 # seeded with a prompt file.
 #
 # Usage:
 #   start-task-agent.sh --repo <dir> --branch <name> --prompt-file <file> \
 #       [--profile <name>] [--agent <pi|claude|omp>] [--label <text>] \
 #       [--remote <name>] [--base <ref>] [--session <rex id|label>] [--focus] [--dry-run]
+#   start-task-agent.sh --resume <worktree> --prompt-file <file> [--session <rex id|label>] \
+#       [--profile ...] [--agent ...] [--label ...] [--focus] [--dry-run]       # Rex only
 #
-# --label is the herdr workspace / Rex session name (or Rex tab name with --session).
-# --session (Rex only) opens the agent as a new tab in that existing session instead of
-# creating a session; close-workspace then closes just that tab. Default: derived from the branch as
+# --label is the herdr workspace / Rex tab name. Default: derived from the branch as
 # "<TICKET-ID> <short desc>", e.g. johnli/get-4050-fix-appt-dedupe -> "GET-4050 fix appt dedupe".
+# Rex: the agent runs in a new tab of --session, or of a new session named --label. The
+# tab is recorded with its worktree, so close-workspace can close it (never the session).
+# --resume relaunches an existing task worktree (after a crash, or a closed tab) in a new
+# tab, by default in the session of its previous tab, and moves its record there.
 #
-# Prints a JSON summary (workspace, pane, worktree path, branch) on success.
+# Prints a JSON summary (workspace, window, pane, worktree path, branch) on success.
 set -euo pipefail
 
 die() { echo "start-task-agent: $*" >&2; exit 1; }
@@ -42,7 +46,7 @@ label_from_branch() {
 }
 
 REPO="" BRANCH="" PROMPT_FILE="" PROFILE="default" AGENT="pi" LABEL=""
-REMOTE="" BASE="" FOCUS="--no-focus" DRY_RUN=0 SESSION="" SESSION_ID=""
+REMOTE="" BASE="" FOCUS="--no-focus" DRY_RUN=0 SESSION="" SESSION_ID="" RESUME=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -55,9 +59,10 @@ while [ $# -gt 0 ]; do
     --remote) REMOTE="$2"; shift 2 ;;
     --base) BASE="$2"; shift 2 ;;
     --session) SESSION="$2"; shift 2 ;;
+    --resume) RESUME="$2"; shift 2 ;;
     --focus) FOCUS="--focus"; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
-    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
     *) die "unknown arg: $1" ;;
   esac
 done
@@ -67,8 +72,22 @@ MUX="$SCRIPT_DIR/../../_shared/agent-mux.sh"
 BACKEND="$(bash "$MUX" backend)" || die "not running inside herdr (HERDR_ENV=1) or Rex (REX_BLOCK)"
 command -v run-agent >/dev/null || die "run-agent not on PATH (run ~/dev/ai-kit/scripts/install.sh)"
 command -v jq >/dev/null || die "jq not on PATH"
-[ -n "$REPO" ] && [ -n "$BRANCH" ] && [ -n "$PROMPT_FILE" ] || die "--repo, --branch, --prompt-file are required"
-REPO="$(cd "$REPO" && git rev-parse --show-toplevel)" || die "not a git repo: $REPO"
+if [ -n "$RESUME" ]; then
+  [ "$BACKEND" = rex ] || die "--resume is Rex only (herdr: 'herdr worktree open')"
+  [ -z "$REPO$BRANCH" ] || die "--resume takes the repo and branch from the worktree; drop --repo/--branch"
+  [ -n "$PROMPT_FILE" ] || die "--prompt-file is required"
+  WT_PATH="$(cd "$RESUME" && git rev-parse --show-toplevel)" || die "not a git worktree: $RESUME"
+  WT_PATH="$(cd "$WT_PATH" && pwd -P)"
+  [ "$(git -C "$WT_PATH" rev-parse --path-format=absolute --git-common-dir)" != \
+    "$(git -C "$WT_PATH" rev-parse --path-format=absolute --git-dir)" ] ||
+    die "$WT_PATH is a main checkout, not a task worktree"
+  BRANCH="$(git -C "$WT_PATH" symbolic-ref --short -q HEAD)" || die "$WT_PATH has no branch checked out"
+  case "$BRANCH" in main|master) die "$WT_PATH is on $BRANCH, not a task branch" ;; esac
+  REPO="$WT_PATH"
+else
+  [ -n "$REPO" ] && [ -n "$BRANCH" ] && [ -n "$PROMPT_FILE" ] || die "--repo, --branch, --prompt-file are required"
+  REPO="$(cd "$REPO" && git rev-parse --show-toplevel)" || die "not a git repo: $REPO"
+fi
 PROMPT_FILE="$(cd "$(dirname "$PROMPT_FILE")" && pwd)/$(basename "$PROMPT_FILE")"
 [ -s "$PROMPT_FILE" ] || die "prompt file missing or empty: $PROMPT_FILE"
 profiles="$(run-agent --list-profiles)"
@@ -77,10 +96,13 @@ if [ -n "$SESSION" ]; then
   [ "$BACKEND" = rex ] || die "--session is Rex only (herdr always gets a new workspace)"
   SESSION_ID="$(rex session inspect "$SESSION" --json 2>/dev/null | jq -er '.session_id')" ||
     die "no such Rex session: $SESSION"
-  # A task session from an earlier run is closed (rex kill) with its own worktree; a tab
-  # in it would go down with it.
-  ! bash "$MUX" session-record "$SESSION_ID" >/dev/null 2>&1 ||
-    die "Rex session $SESSION is another task's session (started by start-task-agent); pick a shared one or omit --session"
+elif [ -n "$RESUME" ]; then
+  # Default: back into the session of the task's previous tab (where it is now, or was).
+  if prev="$(bash "$MUX" session-record --worktree "$WT_PATH" 2>/dev/null)"; then
+    SESSION_ID="$(bash "$MUX" tab-session "$(jq -r '.window_id' <<<"$prev")" 2>/dev/null)" ||
+      SESSION_ID="$(rex session inspect "$(jq -r '.session_id' <<<"$prev")" --json 2>/dev/null |
+                    jq -er '.session_id')" || SESSION_ID=""
+  fi
 fi
 
 # Remote: explicit > `fork` (upstream in fork-based setups) > `origin`.
@@ -95,8 +117,10 @@ LABEL="${LABEL:-$(label_from_branch "$BRANCH")}"
 
 # Same layout herdr uses, so both tools (and pi's folder trust) see one set of worktrees.
 # Name by the main checkout even when --repo is itself a linked worktree.
-REPO_NAME="$(basename "$(dirname "$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)")")"
-WT_PATH="${WORKTREE_ROOT:-$HOME/.herdr/worktrees}/$REPO_NAME/${BRANCH//\//-}"
+if [ -z "$RESUME" ]; then
+  REPO_NAME="$(basename "$(dirname "$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)")")"
+  WT_PATH="${WORKTREE_ROOT:-$HOME/.herdr/worktrees}/$REPO_NAME/${BRANCH//\//-}"
+fi
 
 # Pass the prompt by reference, never inline: inlined text lands in the agent's argv,
 # where a stray `pkill -f <word>` from any workspace can match and kill the session.
@@ -106,26 +130,29 @@ case "$AGENT" in
 esac
 printf -v AGENT_CMD 'run-agent --agent %q --profile %q -- %q' "$AGENT" "$PROFILE" "$INITIAL"
 if [ "$BACKEND" = rex ]; then
-  # Rex: start the agent in an existing checkout without recreating it, launched the
-  # same way as new-session (interactive env, shell afterwards).
-  REX_RECOVER="$(bash "$MUX" launch-command ${SESSION_ID:+--session "$SESSION_ID"} --label "$LABEL" --cwd "$WT_PATH" -- \
-    run-agent --agent "$AGENT" --profile "$PROFILE" -- "$INITIAL")"
+  # Rex: relaunch the agent in the existing worktree (new tab, record moved there).
+  printf -v REX_RECOVER '%q ' "$SCRIPT_DIR/start-task-agent.sh" --resume "$WT_PATH" \
+    --prompt-file "$PROMPT_FILE" --profile "$PROFILE" --agent "$AGENT" --label "$LABEL" \
+    ${SESSION_ID:+--session "$SESSION_ID"}
+  REX_RECOVER="${REX_RECOVER% }"
 fi
 
-if git -C "$REPO" show-ref --verify --quiet "refs/heads/$BRANCH"; then
+if [ -z "$RESUME" ] && git -C "$REPO" show-ref --verify --quiet "refs/heads/$BRANCH"; then
   if [ "$BACKEND" = herdr ]; then
     die "branch already exists: $BRANCH (pick another name or open the existing worktree with 'herdr worktree open')"
   fi
-  die "branch already exists: $BRANCH (pick another name, or if its worktree is at $WT_PATH, start the agent there with: $REX_RECOVER)"
+  die "branch already exists: $BRANCH (pick another name, or if its worktree is at $WT_PATH, relaunch the agent there with: $REX_RECOVER)"
 fi
 
 if [ "$DRY_RUN" = 1 ]; then
   echo "repo:    $REPO"
-  echo "fetch:   git fetch $REMOTE ${BASE#"$REMOTE"/}"
+  [ -n "$RESUME" ] || echo "fetch:   git fetch $REMOTE ${BASE#"$REMOTE"/}"
   echo "label:   $LABEL"
   echo "backend: $BACKEND"
   if [ "$BACKEND" = herdr ]; then
     echo "create:  herdr worktree create --cwd $REPO --branch $BRANCH --base $BASE --label \"$LABEL\" $FOCUS"
+  elif [ -n "$RESUME" ]; then
+    echo "resume:  $WT_PATH on $BRANCH"
   else
     echo "create:  git -C $REPO worktree add -b $BRANCH $WT_PATH $BASE"
     if [ -n "$SESSION_ID" ]; then
@@ -133,12 +160,13 @@ if [ "$DRY_RUN" = 1 ]; then
     else
       echo "session: rex new \"$LABEL\" -c $WT_PATH${FOCUS/--no-focus/}"
     fi
+    echo "record:  tab -> $WT_PATH"
   fi
   echo "run:     $AGENT_CMD"
   exit 0
 fi
 
-git -C "$REPO" fetch --quiet "$REMOTE" "${BASE#"$REMOTE"/}" || die "git fetch $REMOTE failed"
+[ -n "$RESUME" ] || git -C "$REPO" fetch --quiet "$REMOTE" "${BASE#"$REMOTE"/}" || die "git fetch $REMOTE failed"
 
 if [ "$BACKEND" = herdr ]; then
   wt_json="$(herdr worktree create --cwd "$REPO" --branch "$BRANCH" --base "$BASE" --label "$LABEL" $FOCUS)"
@@ -151,29 +179,29 @@ if [ "$BACKEND" = herdr ]; then
   sleep 2
   herdr pane run "$pane_id" "$AGENT_CMD" >/dev/null
 else
-  [ ! -e "$WT_PATH" ] || die "worktree path already exists: $WT_PATH"
-  mkdir -p "$(dirname "$WT_PATH")"
-  git -C "$REPO" worktree add --quiet -b "$BRANCH" "$WT_PATH" "$BASE" || die "git worktree add failed"
-  wt_path="$WT_PATH"
-  # Keep the worktree on failure: the session/tab may exist even if Rex reported an error.
-  if [ -n "$SESSION_ID" ]; then
-    launch=(new-tab --session "$SESSION_ID") kind=tab check="rex window ls -s $SESSION_ID"
-  else
-    launch=(new-session) kind=session check="rex ls"
+  if [ -z "$RESUME" ]; then
+    [ ! -e "$WT_PATH" ] || die "worktree path already exists: $WT_PATH"
+    mkdir -p "$(dirname "$WT_PATH")"
+    git -C "$REPO" worktree add --quiet -b "$BRANCH" "$WT_PATH" "$BASE" || die "git worktree add failed"
   fi
-  session_json="$(bash "$MUX" "${launch[@]}" --label "$LABEL" --cwd "$wt_path" ${FOCUS/--no-focus/} -- \
-    run-agent --agent "$AGENT" --profile "$PROFILE" -- "$INITIAL")" ||
-    die "Rex $kind launch failed; kept worktree $wt_path on branch $BRANCH. Check '$check' for a
-$kind named \"$LABEL\" first; if there is none, start the agent with: $REX_RECOVER"
+  wt_path="$WT_PATH"
+  # Keep the worktree on failure: the tab may exist even if Rex reported an error.
+  # The mux records the tab with its worktree, so close-workspace can close it.
+  if [ -n "$SESSION_ID" ]; then
+    launch=(new-tab --session "$SESSION_ID") check="rex window ls -s $SESSION_ID"
+  else
+    launch=(new-session) check="rex ls"
+  fi
+  session_json="$(bash "$MUX" "${launch[@]}" --label "$LABEL" --cwd "$wt_path" --worktree "$wt_path" \
+    ${FOCUS/--no-focus/} -- run-agent --agent "$AGENT" --profile "$PROFILE" -- "$INITIAL")" ||
+    die "Rex launch failed; kept worktree $wt_path on branch $BRANCH. Check '$check' for a
+tab named \"$LABEL\" first; if there is none, relaunch the agent with: $REX_RECOVER"
   pane_id="$(jq -r '.pane_id' <<<"$session_json")"
   ws_id="$(jq -r '.workspace_id' <<<"$session_json")"
   window_id="$(jq -r '.window_id // empty' <<<"$session_json")"
-  # close-workspace ends this session (or closes this tab) only together with this worktree.
-  bash "$MUX" register-session "$ws_id" "$wt_path" ${window_id:+--window "$window_id"} ||
-    echo "start-task-agent: couldn't record ${window_id:-$ws_id} -> $wt_path; close-workspace will refuse it" >&2
 fi
 
 jq -n --arg backend "$BACKEND" --arg ws "$ws_id" --arg win "${window_id:-}" --arg label "$LABEL" --arg pane "$pane_id" --arg path "$wt_path" --arg branch "$BRANCH" \
-  --arg base "$BASE" --arg base_sha "$(git -C "$REPO" rev-parse --short "$BASE")" \
+  --arg base "$BASE" --arg base_sha "$(git -C "$REPO" rev-parse --short "$BASE" 2>/dev/null || true)" \
   --arg profile "$PROFILE" --arg agent "$AGENT" --arg prompt "$PROMPT_FILE" \
   '{backend:$backend, workspace_id:$ws, window_id:(if $win == "" then null else $win end), label:$label, pane_id:$pane, worktree:$path, branch:$branch, base:$base, base_sha:$base_sha, agent:$agent, profile:$profile, prompt_file:$prompt}'

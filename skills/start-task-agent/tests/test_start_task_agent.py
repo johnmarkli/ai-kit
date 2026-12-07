@@ -1,4 +1,4 @@
-"""Rex launch-failure contract for start-task-agent; stub rex/run-agent, real git."""
+"""Rex launch, record and resume contract for start-task-agent; stub rex/run-agent, real git."""
 
 import json
 import os
@@ -8,6 +8,33 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/start-task-agent.sh"
+
+# rex: record argv; fail everything unless REX_OK is set, and tab/session creation with
+# REX_LAUNCH_FAIL. Sessions/tabs for `ls` / `window ls` come from REX_WINDOWS (JSON).
+FAKE_REX = r"""#!/usr/bin/env python3
+import json, os, sys
+a = sys.argv[1:]
+open(os.environ["REX_LOG"], "a").write(json.dumps(a) + "\n")
+if not os.environ.get("REX_OK"):
+    sys.stderr.write("rex: server unavailable\n"); sys.exit(1)
+wins = json.loads(os.environ.get("REX_WINDOWS", "{}"))
+if a[:1] == ["new"] or a[:2] == ["window", "new"]:
+    if os.environ.get("REX_LAUNCH_FAIL"): sys.exit(1)
+    if a[:1] == ["new"]:
+        print(json.dumps({"session_id": "session:t1",
+                          "initial_windows": [{"window_id": "window:n1", "block_ids": ["block:t1"]}]}))
+    else:
+        print(json.dumps({"window_id": os.environ.get("REX_NEW_WINDOW", "window:w1"),
+                          "block_ids": ["block:w1"]}))
+elif a[:2] == ["session", "inspect"]:
+    if a[2] == "missing": sys.exit(1)
+    print(json.dumps({"session_id": a[2] if a[2].startswith("session:") else "session:shared",
+                      "label": a[2]}))
+elif a[:1] == ["ls"]:
+    print(json.dumps({"sessions": [{"session_id": s} for s in wins]}))
+elif a[:2] == ["window", "ls"]:
+    print(json.dumps({"windows": [{"window_id": w} for w in wins[a[a.index("-s") + 1]]]}))
+"""
 
 
 def git(*args, cwd):
@@ -33,58 +60,46 @@ class StartTaskAgentRexTests(unittest.TestCase):
             '#!/usr/bin/env python3\nimport json, os, sys\n'
             'if sys.argv[1:] == ["--list-profiles"]: print("default"); sys.exit()\n'
             'json.dump(sys.argv[1:], open(os.environ["AGENT_LOG"], "w"))\n')
-        # rex: record argv; fail session creation unless REX_OK is set.
-        (bin_dir / "rex").write_text(
-            '#!/usr/bin/env python3\nimport json, os, sys\n'
-            'open(os.environ["REX_LOG"], "a").write(json.dumps(sys.argv[1:]) + "\\n")\n'
-            'if not os.environ.get("REX_OK"):\n'
-            '    sys.stderr.write("rex: server unavailable\\n"); sys.exit(1)\n'
-            'a = sys.argv[1:]\n'
-            'if a[:1] == ["new"]:\n'
-            '    print(json.dumps({"session_id": "session:t1",\n'
-            '                      "initial_windows": [{"block_ids": ["block:t1"]}]}))\n'
-            'elif a[:2] == ["session", "inspect"]:\n'
-            '    if a[2] == "missing": sys.exit(1)\n'
-            '    print(json.dumps({"session_id": "session:shared", "label": a[2]}))\n'
-            'elif a[:2] == ["window", "new"]:\n'
-            '    if os.environ.get("REX_TAB_FAIL"): sys.exit(1)\n'
-            '    print(json.dumps({"window_id": "window:w1", "block_ids": ["block:w1"]}))\n')
+        (bin_dir / "rex").write_text(FAKE_REX)
         for name in ("run-agent", "rex"):
             (bin_dir / name).chmod(0o755)
         self.prompt = root / "prompt.md"
         self.prompt.write_text("do the thing\nsecond line with 'quotes' and $HOME\n")
         self.wt_root = root / "worktrees"
+        self.wt = self.wt_root / "demo" / "me-get-1-demo"
+        self.state = root / "state"
         self.env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
                         REX_BLOCK="block:self", WORKTREE_ROOT=str(self.wt_root),
+                        XDG_STATE_HOME=str(self.state),
                         REX_LOG=str(root / "rex.jsonl"), AGENT_LOG=str(root / "agent.json"))
         for key in ("HERDR_ENV", "HERDR_PANE_ID"):
             self.env.pop(key, None)
 
-    def run_script(self, *extra):
+    def run_script(self, *extra, new=True):
+        args = ["--repo", str(self.repo), "--branch", "me/get-1-demo"] if new else []
         return subprocess.run(
-            ["bash", str(SCRIPT), "--repo", str(self.repo), "--branch", "me/get-1-demo",
-             "--prompt-file", str(self.prompt), *extra],
+            ["bash", str(SCRIPT), *args, "--prompt-file", str(self.prompt), *extra],
             env=self.env, text=True, capture_output=True, check=False)
 
-    def test_rex_launch_records_session_worktree(self):
-        # R1: close-workspace only ends a Rex session together with its recorded worktree.
-        state = Path(self.temp.name) / "state"
-        self.env.update(REX_OK="1", XDG_STATE_HOME=str(state))
+    def rex_calls(self):
+        return [json.loads(line) for line in Path(self.env["REX_LOG"]).read_text().splitlines()]
+
+    def record(self, window):
+        path = self.state / f"ai-kit/rex-sessions/{window.replace(':', '_')}.json"
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def test_new_session_records_its_tab(self):
+        self.env["REX_OK"] = "1"
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         out = json.loads(result.stdout)
-        self.assertEqual(out["workspace_id"], "session:t1")
-        record = json.loads((state / "ai-kit/rex-sessions/session_t1.json").read_text())
-        self.assertEqual(record["session_id"], "session:t1")
-        self.assertEqual(record["worktree"], os.path.realpath(out["worktree"]))
-        self.assertEqual(record["branch"], "me/get-1-demo")
+        self.assertEqual((out["workspace_id"], out["window_id"]), ("session:t1", "window:n1"))
+        record = self.record("window:n1")
+        self.assertEqual((record["session_id"], record["worktree"], record["branch"]),
+                         ("session:t1", os.path.realpath(out["worktree"]), "me/get-1-demo"))
 
-    def rex_calls(self):
-        return [json.loads(l) for l in Path(self.env["REX_LOG"]).read_text().splitlines()]
-
-    def test_rex_session_opens_a_named_tab_and_records_the_window(self):
-        state = Path(self.temp.name) / "state"
-        self.env.update(REX_OK="1", XDG_STATE_HOME=str(state))
+    def test_session_opens_a_named_tab_and_records_it(self):
+        self.env["REX_OK"] = "1"
         result = self.run_script("--session", "scheduling indy")
         self.assertEqual(result.returncode, 0, result.stderr)
         out = json.loads(result.stdout)
@@ -94,77 +109,78 @@ class StartTaskAgentRexTests(unittest.TestCase):
         self.assertFalse(any(c[:1] == ["new"] for c in calls), "must not create a session")
         tab = next(c for c in calls if c[:2] == ["window", "new"])
         self.assertEqual(tab[2:5], ["GET-1 demo", "-s", "session:shared"])
-        record = json.loads((state / "ai-kit/rex-sessions/window_w1.json").read_text())
-        self.assertEqual((record["session_id"], record["window_id"], record["branch"]),
-                         ("session:shared", "window:w1", "me/get-1-demo"))
-        self.assertFalse((state / "ai-kit/rex-sessions/session_shared.json").exists())
+        self.assertEqual(self.record("window:w1")["session_id"], "session:shared")
 
-    def test_failed_rex_tab_launch_keeps_worktree_and_recovers_into_the_tab(self):
-        self.env.update(REX_OK="1", REX_TAB_FAIL="1",
-                        XDG_STATE_HOME=str(Path(self.temp.name) / "state"))
-        result = self.run_script("--session", "scheduling indy")
-        self.assertNotEqual(result.returncode, 0)
-        wt = self.wt_root / "demo" / "me-get-1-demo"
-        self.assertTrue((wt / ".git").exists(), "worktree must be kept for recovery")
-        self.assertIn("Rex tab launch failed", result.stderr)
-        self.assertIn("rex window ls -s session:shared", result.stderr)
-        recover = result.stderr.split("start the agent with: ", 1)[1].strip()
-        tab = next(c for c in self.rex_calls() if c[:2] == ["window", "new"])
-        Path(self.env["REX_LOG"]).unlink()
-        subprocess.run(["bash", "-c", recover], env={**self.env, "REX_TAB_FAIL": ""},
-                       check=True, capture_output=True)
-        # The recovery opens the same tab the script tried (minus --json/--focus=false).
-        self.assertEqual(self.rex_calls()[0],
-                         [a for a in tab if a not in ("--json", "--focus=false")])
-
-    def test_rex_session_refuses_unknown_or_task_sessions(self):
-        state = Path(self.temp.name) / "state"
-        self.env.update(REX_OK="1", XDG_STATE_HOME=str(state))
+    def test_unknown_session_is_refused(self):
+        self.env["REX_OK"] = "1"
         result = self.run_script("--session", "missing")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("no such Rex session", result.stderr)
-        # A session start-task-agent created for another task is killed with that task.
-        folder = state / "ai-kit/rex-sessions"
-        folder.mkdir(parents=True, mode=0o700)
-        (folder / "session_shared.json").write_text(json.dumps(
-            {"session_id": "session:shared", "worktree": "/x", "branch": "me/x"}))
-        result = self.run_script("--session", "GET-9 other")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("another task's session", result.stderr)
-        self.assertFalse((self.wt_root / "demo/me-get-1-demo").exists())
+        self.assertFalse(self.wt.exists())
 
-    def test_failed_rex_launch_keeps_worktree_and_explains_recovery(self):
-        result = self.run_script()
-        self.assertNotEqual(result.returncode, 0)
-        wt = self.wt_root / "demo" / "me-get-1-demo"
-        self.assertTrue((wt / ".git").exists(), "worktree must be kept for recovery")
-        self.assertIn(f"kept worktree {wt} on branch me/get-1-demo", result.stderr)
-        self.assertIn("rex ls", result.stderr)
-        self.assertIn("rex new", result.stderr)
+    def test_failed_launch_keeps_worktree_and_recovers_with_resume(self):
+        self.env.update(REX_OK="1", REX_LAUNCH_FAIL="1")
+        for extra, launched in (([], ["new"]), (["--session", "scheduling indy"], ["window", "new"])):
+            with self.subTest(extra=extra):
+                result = self.run_script(*extra)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue((self.wt / ".git").exists(), "worktree must be kept for recovery")
+                self.assertIn(f"kept worktree {self.wt} on branch me/get-1-demo", result.stderr)
+                recover = result.stderr.split("relaunch the agent with: ", 1)[1].strip()
+                self.assertIn("--resume", recover)
+                # A retry hits the existing branch and points at the same recovery.
+                retry = self.run_script(*extra)
+                self.assertIn("branch already exists", retry.stderr)
+                self.assertIn(recover, retry.stderr)
+                # The recovery relaunches into a (recorded) tab without recreating anything.
+                Path(self.env["REX_LOG"]).unlink()
+                ok = subprocess.run(["bash", "-c", recover], env={**self.env, "REX_LAUNCH_FAIL": ""},
+                                    text=True, capture_output=True)
+                self.assertEqual(ok.returncode, 0, ok.stderr)
+                out = json.loads(ok.stdout)
+                self.assertEqual(self.record(out["window_id"])["worktree"], os.path.realpath(self.wt))
+                calls = self.rex_calls()
+                self.assertTrue(any(c[:len(launched)] == launched for c in calls))
+                # ...and hands run-agent the prompt by reference (@file), never its contents.
+                launch = next(c for c in calls if c[:len(launched)] == launched)
+                subprocess.run(launch[launch.index("--") + 1:],
+                               env={**self.env, "SHELL": "/usr/bin/true"}, check=True)
+                agent_args = json.loads(Path(self.env["AGENT_LOG"]).read_text())
+                self.assertEqual(agent_args[:5], ["--agent", "pi", "--profile", "default", "--"])
+                self.assertTrue(agent_args[5].startswith("@"))
+                self.assertNotIn("do the thing", " ".join(agent_args))
+                subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", str(self.wt)],
+                               check=True)
+                subprocess.run(["git", "-C", str(self.repo), "branch", "-D", "me/get-1-demo"],
+                               check=True, capture_output=True)
+                for f in (self.state / "ai-kit/rex-sessions").glob("*.json"):
+                    f.unlink()
 
-        # A retry hits the existing branch and points at the Rex recovery, not herdr.
-        retry = self.run_script()
-        self.assertNotEqual(retry.returncode, 0)
-        self.assertIn("branch already exists", retry.stderr)
-        self.assertNotIn("herdr worktree open", retry.stderr)
-        recover = retry.stderr.split("start the agent there with: ", 1)[1].rstrip(")\n")
-        self.assertEqual(recover, result.stderr.split("start the agent with: ", 1)[1].strip())
-
-        # The recovery command launches exactly like the normal path...
+    def test_resume_returns_to_the_previous_tabs_session_and_moves_the_record(self):
+        self.env["REX_OK"] = "1"
+        self.assertEqual(self.run_script("--session", "session:shared").returncode, 0)
+        self.assertEqual(self.record("window:w1")["session_id"], "session:shared")
+        # The agent crashed; its tab (window:w1) was then moved to session:other.
+        self.env["REX_WINDOWS"] = json.dumps({"session:shared": [], "session:other": ["window:w1"]})
         Path(self.env["REX_LOG"]).unlink()
-        subprocess.run(["bash", "-c", recover], env={**self.env, "REX_OK": "1"}, check=True)
-        rex_args = json.loads(Path(self.env["REX_LOG"]).read_text().splitlines()[0])
-        self.assertEqual(rex_args[:5], ["new", "GET-1 demo", "-c", str(wt), "--interactive"])
-        launched = rex_args[rex_args.index("--") + 1 :]
-        # ...and what Rex would run hands run-agent the prompt by reference (@file),
-        # never its contents, which would land in argv (see #8).
-        subprocess.run(launched, env={**self.env, "SHELL": "/usr/bin/true"}, check=True)
-        agent_args = json.loads(Path(self.env["AGENT_LOG"]).read_text())
-        self.assertEqual(agent_args[:5], ["--agent", "pi", "--profile", "default", "--"])
-        self.assertEqual(os.path.realpath(agent_args[5].removeprefix("@")),
-                         os.path.realpath(self.prompt))
-        self.assertTrue(agent_args[5].startswith("@"))
-        self.assertNotIn("do the thing", " ".join(agent_args))
+        self.env["REX_NEW_WINDOW"] = "window:w2"
+        result = self.run_script("--resume", str(self.wt), new=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        tab = next(c for c in self.rex_calls() if c[:2] == ["window", "new"])
+        self.assertEqual(tab[2:5], ["GET-1 demo", "-s", "session:other"])
+        self.assertFalse(any(c[:2] == ["worktree", "add"] for c in self.rex_calls()))
+        # One tab per worktree: the record moved to the new tab.
+        self.assertIsNone(self.record("window:w1"))
+        self.assertEqual(self.record("window:w2")["session_id"], "session:other")
+        self.assertEqual(json.loads(result.stdout)["window_id"], "window:w2")
+
+    def test_resume_refuses_non_task_checkouts(self):
+        self.env["REX_OK"] = "1"
+        result = self.run_script("--resume", str(self.repo), new=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("main checkout", result.stderr)
+        result = self.run_script("--resume", str(self.repo))
+        self.assertIn("drop --repo/--branch", result.stderr)
 
 
 if __name__ == "__main__":
