@@ -267,6 +267,23 @@ class AgentMuxTests(unittest.TestCase):
         result = self.mux("prompt", "block:b1", str(self.write_prompt()))
         self.assert_no_enter(result, "Enter was not pressed")
 
+    def test_rex_prompt_short_last_line_must_be_the_editor_bottom_line(self):
+        # Q1: "y" appears inside the cwd dialog ("Continue in /y") but isn't the paste.
+        self.screen_after_paste(None).write_text(CWD_DIALOG_UI)
+        result = self.mux("prompt", "block:b1", str(self.write_prompt("Proceed?\ny\n")))
+        self.assert_no_enter(result, "Enter was not pressed")
+        # A short one-line prompt shown as the editor's bottom line is submitted.
+        self.screen_after_paste("ok")
+        result = self.mux("prompt", "block:b1", str(self.write_prompt("ok\n")))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls()[-1][-1], "enter")
+
+    def test_rex_prompt_refuses_whitespace_only_file(self):
+        result = self.mux("prompt", "block:b1", str(self.write_prompt(" \n\t\n")))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("only whitespace", result.stderr)
+        self.assertFalse(any(c[1] in ("send", "send-key") for c in self.calls()))
+
     def test_rex_prompt_no_enter_when_editor_shows_other_text(self):
         self.screen_after_paste("something else entirely")
         result = self.mux("prompt", "block:b1", str(self.write_prompt()))

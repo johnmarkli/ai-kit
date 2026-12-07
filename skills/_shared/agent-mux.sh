@@ -25,8 +25,20 @@
 # Rex has no agent detection. A pane counts as pi only while its terminal title
 # starts with "π" and the process that set that title is still running; pi's live
 # UI at the bottom of the screen then gives working / blocked (dialog) / idle.
-# Anything else is "unknown". `prompt` only types into an empty pi editor. Rex's capture can lose scrollback after pi redraws,
-# so long reports should be written to a file rather than read from the screen.
+# Anything else is "unknown". `prompt` only types into an empty pi editor.
+#
+# Known limits (Rex only; best effort, fails safe by refusing when unsure):
+# - Check-then-send isn't atomic: pi may exit or open a dialog between steps.
+# - Before Enter, the editor must show the paste (pi's "[paste #" placeholder, the
+#   prompt's last line as the editor's bottom line, or its first 20 characters).
+#   A dialog repeating that text right after the paste could still get the Enter;
+#   a last line that wraps oddly (wide/CJK text, deep indent) is refused instead.
+# - A draft ending in a divider exactly as wide as the editor, or a labelled one
+#   ("── notes ──"), can look like an empty editor.
+# - Relies on pi's title, editor borders, Working indicator and dialog key help;
+#   if pi changes them, status degrades to "unknown" and `prompt` refuses.
+# - Rex's capture can lose scrollback after pi redraws (e.g. after compaction), so
+#   long reports should be written to a file rather than read from the screen.
 set -euo pipefail
 
 die() { echo "agent-mux: $*" >&2; exit 1; }
@@ -117,8 +129,16 @@ rex_ui_state() {
   done
   if [[ "$mode" = editor-only ]]; then
     if (( upper >= 0 )); then
+      # A short last line could match unrelated text ("y" in "Continue in /y"), so it
+      # must be the editor's whole bottom line; longer ones match as a substring.
+      local bottom="${lines[lower-1]}"
+      bottom="${bottom#"${bottom%%[![:space:]]*}"}"; bottom="${bottom%"${bottom##*[![:space:]]}"}"
+      if (( ${#needle} < 8 )) && [[ -n "$needle" && "$bottom" = "$needle" ]]; then
+        echo editor; return
+      fi
       for (( i = upper + 1; i < lower; i++ )); do
-        if [[ "${lines[i]}" == *"[paste #"* || ( -n "$needle" && "${lines[i]}" == *"$needle"* ) ]]; then
+        if [[ "${lines[i]}" == *"[paste #"* ||
+              ( ${#needle} -ge 8 && "${lines[i]}" == *"$needle"* ) ]]; then
           echo editor; return
         fi
       done
@@ -278,6 +298,7 @@ case "$sub" in
   prompt)
     pane="${1:?prompt: PANE required}" file="${2:?prompt: FILE required}"; shift 2
     [[ -s "$file" && -r "$file" ]] || die "prompt: unreadable or empty file: $file"
+    grep -q '[^[:space:]]' "$file" || die "prompt: file has only whitespace: $file"
     wait_ms=""
     [[ "${1:-}" = --wait ]] && wait_ms="$2"
     case "$BACKEND" in
@@ -349,6 +370,6 @@ case "$sub" in
         done | jq -sc '.' ;;
     esac ;;
 
-  ""|-h|--help) sed -n '2,29p' "$0" ;;
+  ""|-h|--help) sed -n '2,41p' "$0" ;;
   *) die "unknown command: $sub" ;;
 esac

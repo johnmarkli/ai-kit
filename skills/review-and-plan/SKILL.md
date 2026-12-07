@@ -141,8 +141,9 @@ or `unknown` states, and don't answer trust/approval dialogs automatically.
 Once the reviewer is confirmed ready, submit **once** using the saved prompt file.
 Under Rex, `prompt` only pastes into pi's empty editor (it refuses a shell, a dialog,
 a busy agent, or unsent text already in the editor), then confirms pi and its editor
-are still there before pressing Enter, and fails otherwise. This is best effort (Rex can't make it atomic),
-so still inspect the pane first. If `prompt` fails after pasting, the text may sit
+are still there and show the paste before pressing Enter, and fails otherwise. This
+is best effort (see "Known limits" in `../_shared/agent-mux.sh`), so still inspect
+the pane first. If `prompt` fails after pasting, the text may sit
 unsent in the editor: read the pane and surface it; don't resubmit blindly:
 
 ```bash
