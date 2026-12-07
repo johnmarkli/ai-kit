@@ -514,12 +514,39 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.assertEqual([c for c in self.calls() if c[0] == "rex"][-1],
                          ["rex", "kill", "session:s9"])
 
+    def test_rex_resume_honours_worktree_assertion(self):
+        # U1: an interrupted close (worktree gone) must still refuse another --worktree.
+        self.use_rex()
+        self.cfg["rex_kill_fails"] = True
+        self.run_rex("--execute")
+        self.assertFalse(self.wt.exists())
+        self.cfg["rex_kill_fails"] = False
+        self.log.unlink()
+        r, _ = self.run_rex("--worktree", str(self.repo), "--execute", cwd=self.repo)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("doesn't match", r.stderr)
+        self.assertFalse(any(c[:2] == ["rex", "kill"] for c in self.calls()))
+        self.assertTrue(json.loads(self.record.read_text())["closing"])
+        # The recorded (now missing) path itself is accepted.
+        r, out = self.run_rex("--worktree", str(self.wt), "--execute", cwd=self.repo)
+        self.assertEqual((r.returncode, out["status"]), (0, "closed"), r.stderr)
+
+    def test_rex_own_session_failed_end_is_not_reported_closed(self):
+        # U3: the pre-kill report for our own session says "closing", not "closed".
+        self.use_rex()
+        self.cfg.update(rex_my_session="session:s9", rex_kill_fails=True)
+        r, out = self.run_rex("--execute")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(out["status"], "closing")
+        self.assertIn("re-run to finish", r.stderr)
+        self.assertTrue(json.loads(self.record.read_text())["closing"])
+
     def test_rex_own_session_reports_before_ending_itself(self):
         self.use_rex()
         self.cfg["rex_my_session"] = "session:s9"
         r, out = self.run_rex("--execute")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(out["status"], "closed")
+        self.assertEqual(out["status"], "closing")
         # Ending our own session ends this process, so the record (marked closing) is
         # still there; the session id is never reused.
         self.assertTrue(json.loads(self.record.read_text())["closing"])

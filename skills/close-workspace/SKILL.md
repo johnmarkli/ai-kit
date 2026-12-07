@@ -82,7 +82,8 @@ Give the closed workspace label, branch, PR (number + state), and what was remov
 - **Closing your own workspace:** the final close (`herdr workspace close` / `rex kill`)
   ends this session,
   so send the summary *before* running `--execute`, and make `--execute` your last
-  tool call.
+  tool call. Under Rex its JSON then says `status: closing` (the session ends right
+  after); if ending fails, the script exits non-zero and a re-run finishes the close.
 - **On failure** (e.g. `git worktree remove` refuses): report the error and the state
   left behind. Don't retry with `--force`, `rm -rf` the worktree, or close the
   workspace by hand.

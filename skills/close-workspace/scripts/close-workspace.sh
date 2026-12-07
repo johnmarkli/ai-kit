@@ -84,7 +84,8 @@ check_panes() {
 # end it first so a failure leaves a record that a re-run can finish.
 end_rex_session() {
   if [ "$WS" = "$MY_WS" ]; then
-    report closed
+    # Not "closed" yet: if ending fails, this process survives and exits non-zero.
+    report closing
     bash "$MUX" close-workspace "$WS" \
       || die "couldn't end Rex session $WS; its record is kept, re-run to finish closing"
   else
@@ -114,6 +115,18 @@ else
   WT="$(jq -r '.worktree // ""' <<<"$REC")"
   REC_BRANCH="$(jq -r '.branch // ""' <<<"$REC")"
   [ -n "$WT" ] && [ -n "$REC_BRANCH" ] || die "incomplete record for $WS; close it by hand"
+  # An explicit --worktree must name the recorded checkout, also when resuming a close
+  # whose worktree is already gone (then resolve its parent, which still exists).
+  if [ -n "$WT_ARG" ]; then
+    if [ -e "$WT_ARG" ]; then
+      given="$(cd "$WT_ARG" 2>/dev/null && pwd -P)"
+    else
+      given="${WT_ARG%/}"
+      given="$(cd "$(dirname "$given")" 2>/dev/null && pwd -P)/$(basename "$given")" || given="${WT_ARG%/}"
+    fi
+    [ "$given" = "$WT" ] \
+      || die "--worktree $WT_ARG doesn't match session $WS's recorded worktree $WT; nothing changed"
+  fi
   # An earlier --execute removed the worktree but couldn't end the session: finish it.
   if [ "$(jq -r '.closing // false' <<<"$REC")" = true ] && [ ! -e "$WT" ]; then
     BRANCH="$REC_BRANCH" HEAD_SHA="" PR_JSON=null
@@ -123,10 +136,6 @@ else
     if [ "$EXECUTE" = 0 ]; then report ready; exit 0; fi
     end_rex_session
     exit 0
-  fi
-  if [ -n "$WT_ARG" ]; then
-    [ "$(cd "$WT_ARG" 2>/dev/null && pwd -P)" = "$WT" ] \
-      || die "--worktree $WT_ARG doesn't match session $WS's recorded worktree $WT; nothing changed"
   fi
   [ -d "$WT" ] || die "recorded worktree missing: $WT"
   [ "$(git -C "$WT" rev-parse --show-toplevel 2>/dev/null)" = "$WT" ] \

@@ -86,11 +86,14 @@ rex_screen() { rexb "$1" capture --unwrap --trim 2>/dev/null; }
 # must still run and must not have become a bare interactive shell, e.g. a launch
 # wrapper that exec'd "$SHELL -il" under the same pid.
 rex_pi_running() {
-  local info title pid args
+  local info title pid stat args
   info="$(rexb "$1" do com.superlogical.terminal.title --json 2>/dev/null)" || return 1
   title="$(jq -r '.title // ""' <<<"$info")"
   pid="$(jq -r '.owner.pid // empty' <<<"$info")"
   [[ "$title" == π* && -n "$pid" ]] || return 1
+  # A zombie keeps its pid (and ps entry) until reaped: it isn't running anything.
+  stat="$(ps -o stat= -p "$pid" 2>/dev/null)" || return 1
+  [[ "${stat#"${stat%%[![:space:]]*}"}" != Z* ]] || return 1
   args="$(ps -o args= -p "$pid" 2>/dev/null)" || return 1
   ! grep -qE '^-?([^ ]*/)?(zsh|bash|fish|sh|dash|ksh|tcsh)( --?[A-Za-z][A-Za-z-]*)*[[:space:]]*$' <<<"$args"
 }
@@ -438,6 +441,8 @@ case "$sub" in
     parent="${XDG_STATE_HOME:-$HOME/.local/state}/ai-kit"
     reg_dir="$parent/rex-sessions"
     reg="$reg_dir/${sid//[^A-Za-z0-9._-]/_}.json"
+    [[ ! -L "$parent" && ! -L "$reg_dir" ]] ||
+      die "session records folder isn't a real directory owned by you: $reg_dir"
     if [[ "$sub" = register-session ]]; then (umask 077; mkdir -p "$reg_dir"); fi
     if [[ -e "$reg_dir" || -L "$reg_dir" ]]; then
       [[ ! -L "$parent" && ! -L "$reg_dir" && -d "$reg_dir" && -O "$reg_dir" ]] ||
@@ -461,6 +466,19 @@ case "$sub" in
           if [[ -e "$reg" ]]; then
             old="$(jq -r '.worktree // ""' "$reg" 2>/dev/null)"
             [[ "$old" = "$wt" ]] || die "$sid is already recorded for another worktree: $old"
+            old_branch="$(jq -r '.branch // ""' "$reg" 2>/dev/null)"
+            [[ "$old_branch" = "$branch" ]] ||
+              die "$sid is already recorded for branch $old_branch, not $branch"
+            exit 0   # same binding: keep the record as is (including a closing mark)
+          fi
+          # Drop records of sessions that no longer exist, but only with a complete
+          # session list (an unreachable server must not look like "all gone").
+          if live="$(rex ls --json 2>/dev/null | jq -er '[.sessions[].session_id] | join("\n")')"; then
+            for f in "$reg_dir"/*.json; do
+              [[ -f "$f" && ! -L "$f" ]] || continue
+              other="$(jq -r '.session_id // ""' "$f" 2>/dev/null)"
+              [[ -z "$other" ]] || grep -qxF -- "$other" <<<"$live" || rm -f "$f"
+            done
           fi
           new="$(jq -nc --arg s "$sid" --arg w "$wt" --arg b "$branch" \
                  '{session_id:$s, worktree:$w, branch:$b, created_at:(now | todate)}')"
