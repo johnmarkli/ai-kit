@@ -704,6 +704,40 @@ class AgentMuxTests(unittest.TestCase):
         self.assertEqual(self.mux("retire-tab", "window:w1").returncode, 0)
         self.assertIn(["rex", "window", "close", "-s", "session:shared", "window:w1"], self.calls())
 
+    def test_rex_registering_drops_only_finished_closes(self):
+        # A close of its own tab ends close-workspace before it can drop the record;
+        # registration removes such leftovers, and nothing else.
+        self.env["XDG_STATE_HOME"] = str(self.root / "state")
+        folder = self.root / "state/ai-kit/rex-sessions"
+        cases = {  # window: (closing, worktree exists, tab listed)
+            "window:done": (True, False, False),      # finished: dropped
+            "window:tabopen": (True, False, True),    # tab still open: kept
+            "window:wtleft": (True, True, False),     # worktree still there: kept
+            "window:live": (False, False, False),     # not closing: kept
+        }
+        listed = [w for w, (_, _, tab) in cases.items() if tab] + ["window:new", "window:x"]
+        self.env.update(REX_SESSIONS="session:s1", REX_WINDOWS=json.dumps({"session:s1": listed}))
+        for i, (win, (closing, wt_exists, _)) in enumerate(cases.items()):
+            wt = self.git_worktree(f"w{i}", f"me/b{i}")
+            self.mux("register-session", "session:s1", str(wt), "--window", win)
+            if closing:
+                self.mux("register-session", win, "--closing")
+            if not wt_exists:
+                subprocess.run(["rm", "-rf", str(wt)], check=True)
+        r = self.mux("register-session", "session:s1", str(self.git_worktree("new", "me/new")),
+                     "--window", "window:new")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        left = sorted(f.name for f in folder.glob("window_*.json"))
+        self.assertEqual(left, ["window_live.json", "window_new.json",
+                                "window_tabopen.json", "window_wtleft.json"])
+        # Tabs that can't be listed are kept too.
+        self.env["REX_WINDOWS"] = json.dumps({"session:s1": [w for w in listed if w != "window:new"]})
+        self.mux("register-session", "window:new", "--closing")
+        subprocess.run(["rm", "-rf", str(self.root / "new")], check=True)
+        self.env["REX_SESSIONS"] = "session:s1,session:unlistable"
+        self.mux("register-session", "session:s1", str(self.git_worktree("x", "me/x")), "--window", "window:x")
+        self.assertTrue((folder / "window_new.json").exists())
+
     def test_rex_failed_record_write_keeps_the_old_binding(self):
         # C2: stage and publish the new record before dropping the old one.
         self.env["XDG_STATE_HOME"] = str(self.root / "state")

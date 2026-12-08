@@ -39,6 +39,8 @@
 #   agent-mux.sh register-session SESSION WORKTREE --window W [--unused PID] | register-session W --closing |
 #                session-record (W | --worktree WT) | unregister-session W
 #                                               # Rex only: task tab -> worktree+branch records
+#                                               # (registering drops records of finished
+#                                               # closes: closing + worktree and tab gone)
 #
 # WORKSPACE for panes may be a Rex window id: only that tab's panes are listed.
 #
@@ -704,6 +706,24 @@ case "$sub" in
             [[ "$users" = "[]" ]] ||
               die "$wt is in use by: $(jq -r 'map("\(.pid) \(.command)") | join(", ")' <<<"$users"); not recorded"
           fi
+          # Drop records of finished closes: marked closing, worktree removed, tab gone.
+          # Closing its own tab ends close-workspace before it can drop the record. Only
+          # all three together count; a tab that can't be listed is kept. (A tab moved
+          # during the scan could look gone; two scans make that unlikely, and the cost
+          # is a manual tab close for a close that had already removed its worktree.)
+          for f in "$reg_dir"/window_*.json; do
+            [[ -f "$f" && ! -L "$f" && "$f" != "$reg" ]] || continue
+            [[ "$(jq -r '.closing // false' "$f" 2>/dev/null)" = true ]] || continue
+            fw="$(jq -r '.worktree // ""' "$f")"
+            [[ -n "$fw" && ! -e "$fw" ]] || continue
+            ow="$(jq -r '.window_id // ""' "$f")"
+            gone=1
+            for _ in 1 2; do
+              rc=0; bash "$0" tab-session "$ow" >/dev/null 2>&1 || rc=$?
+              [[ $rc = 1 ]] || { gone=0; break; }
+            done
+            [[ $gone = 0 ]] || rm -f "$f"
+          done
           # One tab per worktree: a relaunch moves the record to its new tab. Records only
           # say which tab to close; whether the worktree is still in use is checked from
           # the processes working in it (worktree-users), not from records or tab scans.
@@ -760,6 +780,6 @@ case "$sub" in
         rex window close -s "$wsid" "$1" >/dev/null ;;
     esac ;;
 
-  ""|-h|--help) sed -n '2,61p' "$0" ;;
+  ""|-h|--help) sed -n '2,63p' "$0" ;;
   *) die "unknown command: $sub" ;;
 esac
