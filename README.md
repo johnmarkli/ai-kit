@@ -221,14 +221,15 @@ Rex. Rex has no agent detection, so its readiness checks are best effort; see
 /skill:close-workspace
 ```
 
-Checks the current (or named) herdr worktree workspace or Rex session for outstanding work
-(under Rex, only sessions `start-task-agent` created and recorded with their worktree):
+Checks the current (or named) herdr worktree workspace or Rex task tab for outstanding work
+(under Rex, only tabs recorded with their worktree at launch by `start-task-agent`; Rex
+sessions are never closed, and an unrecorded tab gets the exact command to record it):
 uncommitted/untracked changes, non-build ignored files, branch stashes, local commits
 not in the PR, an open PR with failing/pending/missing CI or unresolved threads, busy
 agents, unfinished plans, and an open Linear ticket. If anything is outstanding it
 reports and stops. Otherwise it removes the worktree (no `--force`), deletes the local
 branch (kept while the PR is open or checked out elsewhere), prunes remotes, and
-closes the workspace (Rex: ends the session) last. Temp dirs under `/tmp` are listed, never deleted (they can
+closes the workspace (Rex: just the tab) last. Temp dirs under `/tmp` are listed, never deleted (they can
 be shared across workspaces). The script is check-only unless passed `--execute`.
 
 ```bash

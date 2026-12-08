@@ -10,6 +10,16 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/close-workspace.sh"
 
+# Fake lsof preamble: list the caller's ancestors, as a real listing would.
+ANCESTORS = r"""import os as _os, subprocess as _sp
+# The caller's ancestors (cwd /): a real listing always includes its own process.
+_pid = _os.getppid()
+while _pid > 1:
+    print(f"p{_pid}\nR0\ncancestor\nfcwd\nn/")
+    _out = _sp.run(["ps", "-o", "ppid=", "-p", str(_pid)], capture_output=True, text=True).stdout.strip()
+    _pid = int(_out) if _out else 0
+"""
+
 FAKE = """#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -71,7 +81,10 @@ FAKE += r"""elif name == 'rex':
         wins = cfg.get('rex_windows', {}).get(argv[argv.index('-s') + 1], [])
         print(json.dumps({'windows': [{'window_id': w} for w in wins]}))
     elif a[:2] == ['block', 'inspect']:
-        print(json.dumps({'block': {'window_id': cfg.get('rex_my_window', 'window:elsewhere')}}))
+        print(json.dumps({'block': {'window_id': cfg.get('rex_my_window', 'window:elsewhere'),
+                                    'host_id': 'host:local'}}))
+    elif a[:1] == ['whoami']:
+        print(json.dumps({'endpoint': 'unix:///tmp/rex.sock', 'host_id': 'host:local'}))
     elif a[:2] == ['block', 'ls']:
         blocks = cfg['rex_tab_blocks'] if '-w' in argv else cfg['rex_blocks']
         print(json.dumps({'blocks': [{'block_id': b, 'label': 'shell',
@@ -84,6 +97,11 @@ FAKE += r"""elif name == 'rex':
         print({'working': working, 'draft': draft, 'shell': shell}.get(state, idle), end='')
     elif a[:2] == ['do', 'com.superlogical.terminal.title']:
         print(json.dumps({'title': '\u03c0 - wt', 'owner': {'pid': int(os.environ['OWNER_PID'])}}))
+    elif a[:3] == ['block', 'call', 'process']:
+        root = cfg.get('rex_pane_roots', {}).get(argv[argv.index('-b') + 1])
+        if root is None:
+            sys.exit(1)
+        print(json.dumps({'child': {'pid': root, 'name': 'login'}}))
     elif a[:1] == ['kill'] or a[:2] == ['window', 'close']:
         if cfg.get('rex_kill_fails'):
             sys.exit(1)
@@ -409,21 +427,26 @@ class CloseWorkspaceTests(unittest.TestCase):
     # --- Rex ----------------------------------------------------------------
 
     def use_rex(self, blocks=None, record=True, worktree=None, branch=None):
+        # A task tab window:t1 in shared session:s9; the caller sits in session:mine.
         for key in ("HERDR_ENV", "HERDR_WORKSPACE_ID", "HERDR_PANE_ID"):
             self.env.pop(key)
         state = Path(self.temp.name) / "state"
         self.env.update(REX_BLOCK="block:self", OWNER_PID=str(os.getpid()),
                         XDG_STATE_HOME=str(state))
-        self.cfg["rex_blocks"] = blocks or {"block:self": "working", "block:peer": "idle"}
-        self.record = state / "ai-kit" / "rex-sessions" / "session_s9.json"
-        if record:  # what start-task-agent writes for the session it created
-            self.record.parent.mkdir(parents=True, mode=0o700)
+        # Other tabs of the session are busy; only the task tab's panes count.
+        self.cfg["rex_blocks"] = {"block:self": "working", "block:other": "working",
+                                  "block:peer": "idle"}
+        self.cfg["rex_tab_blocks"] = blocks or {"block:self": "working", "block:peer": "idle"}
+        self.cfg["rex_windows"] = {"session:mine": ["window:m1"], "session:s9": ["window:t1"]}
+        self.record = state / "ai-kit" / "rex-sessions" / "window_t1.json"
+        self.record.parent.mkdir(parents=True, mode=0o700)
+        if record:  # what a task launch (new-tab/new-session --worktree) records
             self.record.write_text(json.dumps(
-                {"session_id": "session:s9",
+                {"session_id": "session:s9", "window_id": "window:t1",
                  "worktree": os.path.realpath(worktree or self.wt),
                  "branch": branch or self.branch}))
 
-    def run_rex(self, *extra, cwd=None, workspace="session:s9"):
+    def run_rex(self, *extra, cwd=None, workspace="window:t1"):
         self.cfg_path.write_text(json.dumps(self.cfg))
         ws = ["--workspace", workspace] if workspace else []
         r = subprocess.run(["bash", str(SCRIPT), *ws, *extra], env=self.env, cwd=cwd or self.wt,
@@ -431,110 +454,146 @@ class CloseWorkspaceTests(unittest.TestCase):
         out = json.loads(r.stdout) if r.stdout.strip().startswith("{") else None
         return r, out
 
-    def use_rex_tab(self):
-        # start-task-agent opened the task as tab window:t1 in shared session:s9.
-        self.use_rex(record=False)
-        self.tab_record = self.record.parent / "window_t1.json"
-        self.tab_record.parent.mkdir(parents=True, mode=0o700)
-        self.tab_record.write_text(json.dumps(
-            {"session_id": "session:s9", "window_id": "window:t1",
-             "worktree": os.path.realpath(self.wt), "branch": self.branch}))
-        # Other tabs of the shared session are busy; only the task tab's panes count.
-        self.cfg["rex_blocks"] = {"block:self": "working", "block:other": "working",
-                                  "block:agent": "idle"}
-        self.cfg["rex_tab_blocks"] = {"block:agent": "idle"}
-        # The caller sits in session:mine; the tab is in session:s9.
-        self.cfg["rex_windows"] = {"session:mine": ["window:m1"], "session:s9": ["window:t1"]}
+    def rex_calls(self):
+        return [c for c in self.calls() if c[0] == "rex"]
 
-    def test_rex_tab_closes_only_its_tab(self):
-        self.use_rex_tab()
-        r, out = self.run_rex(workspace="window:t1")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((out["status"], out["workspace_id"], out["label"]),
-                         ("ready", "window:t1", "TST-2 tab"))
-        self.assertEqual(out["actions"][-1], "rex window close window:t1")
-        r, out = self.run_rex("--execute", workspace="window:t1")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(out["status"], "closed")
-        self.assertFalse(self.wt.exists())
-        rex_calls = [c for c in self.calls() if c[0] == "rex"]
-        self.assertEqual(rex_calls[-1], ["rex", "window", "close", "-s", "session:s9", "window:t1"])
-        self.assertIn(["rex", "window", "inspect", "-s", "session:s9", "window:t1", "--json"], rex_calls)
-        self.assertFalse(any(c[:2] == ["rex", "kill"] for c in rex_calls))
-        self.assertFalse(self.tab_record.exists())
+    def fake_lsof(self, procs):
+        # The OS view of who's working where: [[pid, ppid, command, cwd], ...].
+        lsof = self.bin / "lsof"
+        lsof.write_text("#!/usr/bin/env python3\n" + ANCESTORS +
+                        f"for pid, ppid, cmd, cwd in {procs!r}:\n"
+                        "    print(f'p{pid}\\nR{ppid}\\nc{cmd}\\nfcwd\\nn{cwd}')\n")
+        lsof.chmod(0o755)
 
-    def test_rex_tab_busy_pane_in_the_tab_blocks(self):
-        self.use_rex_tab()
-        self.cfg["rex_tab_blocks"] = {"block:agent": "working"}
-        r, out = self.run_rex("--execute", workspace="window:t1")
-        self.assertEqual(r.returncode, 3, r.stderr)
-        self.assertIn("block:agent", " ".join(out["blockers"]))
-        self.assertTrue(self.wt.exists())
-
-    def test_rex_tab_defaults_to_the_current_recorded_tab(self):
-        self.use_rex_tab()
-        self.cfg["rex_my_window"] = "window:t1"
-        r, out = self.run_rex(workspace=None)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(out["workspace_id"], "window:t1")
-
-    def test_rex_tab_session_record_is_not_the_session(self):
-        # The shared session itself has no record, so it can't be ended through the tab's.
-        self.use_rex_tab()
-        r, _ = self.run_rex("--execute")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("no recorded worktree", r.stderr)
-        self.assert_rex_untouched()
-
-    def test_rex_session_with_task_tabs_is_not_ended(self):
+    def test_rex_anything_else_working_in_the_worktree_blocks(self):
+        # Tab records can't see an agent in a moved tab or a dev server; the OS can.
         self.use_rex()
-        self.cfg["rex_blocks"] = {"block:self": "working"}
-        (self.record.parent / "window_t2.json").write_text(json.dumps(
-            {"session_id": "session:s9", "window_id": "window:t2",
-             "worktree": "/elsewhere", "branch": "me/other"}))
-        self.cfg["rex_windows"] = {"session:s9": ["window:own", "window:t2"]}
+        wt = os.path.realpath(self.wt)
+        self.cfg["rex_pane_roots"] = {"block:self": 100, "block:peer": 200}
+        self.fake_lsof([[1, 0, "launchd", "/"],
+                        [100, 1, "login", "/"], [101, 100, "pi", wt],    # this tab's panes:
+                        [200, 1, "login", "/"], [201, 200, "zsh", wt],   # expected
+                        [300, 1, "login", "/"], [301, 300, "node", wt],  # an agent elsewhere
+                        [400, 1, "vite", wt + "/portal"]])               # a dev server
         r, out = self.run_rex("--execute")
         self.assertEqual(r.returncode, 3, r.stderr)
-        self.assertIn("task tab window:t2", " ".join(out["blockers"]))
+        blockers = " ".join(out["blockers"])
+        self.assertIn("process 301 (node) is working in the worktree", blockers)
+        self.assertIn("process 400 (vite)", blockers)
+        self.assertNotIn("process 101", blockers)
+        self.assertNotIn("process 201", blockers)
         self.assert_rex_untouched()
+        # Once they're gone, the close goes ahead.
+        self.fake_lsof([[1, 0, "launchd", "/"], [100, 1, "login", "/"], [101, 100, "pi", wt]])
+        r, out = self.run_rex("--execute")
+        self.assertEqual((r.returncode, out["status"]), (0, "closed"), r.stderr)
 
-    def test_rex_session_with_a_task_tab_moved_in_is_not_ended(self):
-        # The tab was recorded in session:shared, then moved into session:s9.
+    def test_rex_unreadable_process_list_blocks(self):
+        # C10: no trustworthy process list means "can't tell", never "unused".
         self.use_rex()
-        self.cfg["rex_blocks"] = {"block:self": "working"}
-        (self.record.parent / "window_t3.json").write_text(json.dumps(
-            {"session_id": "session:shared", "window_id": "window:t3",
-             "worktree": "/elsewhere", "branch": "me/other"}))
-        self.cfg["rex_windows"] = {"session:s9": ["window:own", "window:t3"],
-                                   "session:shared": []}
+        lsof = self.bin / "lsof"
+        lsof.write_text("#!/bin/sh\nexit 2\n")
+        lsof.chmod(0o755)
         r, out = self.run_rex("--execute")
         self.assertEqual(r.returncode, 3, r.stderr)
-        self.assertIn("task tab window:t3", " ".join(out["blockers"]))
+        self.assertIn("couldn't check which processes are working", " ".join(out["blockers"]))
         self.assert_rex_untouched()
+
+    def test_rex_pane_whose_processes_cant_be_read_blocks(self):
+        # No process tree for a tab pane: its shell in the worktree isn't excused.
+        self.use_rex()
+        wt = os.path.realpath(self.wt)
+        self.cfg["rex_pane_roots"] = {"block:self": 100}  # block:peer unknown
+        self.fake_lsof([[1, 0, "launchd", "/"], [200, 1, "login", "/"], [201, 200, "zsh", wt]])
+        r, out = self.run_rex("--execute")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("process 201 (zsh)", " ".join(out["blockers"]))
 
     def assert_rex_untouched(self):
         self.assertTrue(self.wt.exists())
-        self.assertFalse(any(c[:2] == ["rex", "kill"] for c in self.calls()))
+        self.assertFalse(any(c[:2] == ["rex", "kill"] or c[1:3] == ["window", "close"]
+                             for c in self.rex_calls()))
 
     def test_rex_ready_uses_the_recorded_worktree(self):
         self.use_rex()
         r, out = self.run_rex(cwd=self.bin)  # the caller's cwd doesn't matter
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((out["status"], out["workspace_id"], out["label"]),
-                         ("ready", "session:s9", "TST-1 thing"))
+                         ("ready", "window:t1", "TST-2 tab"))
         self.assertEqual(os.path.realpath(out["worktree"]), os.path.realpath(self.wt))
-        self.assertEqual(out["actions"][-1], "rex kill session:s9")
+        self.assertEqual(out["actions"][-1], "rex window close window:t1")
         self.assertFalse(any(c[0] == "herdr" for c in self.calls()))
 
-    def test_rex_refuses_unrecorded_session(self):
+    def test_rex_execute_closes_only_the_tab(self):
+        self.use_rex()
+        r, out = self.run_rex("--execute")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(out["status"], "closed")
+        self.assertFalse(self.wt.exists())
+        self.assertFalse(self.record.exists())
+        calls = self.rex_calls()
+        self.assertEqual(calls[-1], ["rex", "window", "close", "-s", "session:s9", "window:t1"])
+        self.assertIn(["rex", "window", "inspect", "-s", "session:s9", "window:t1", "--json"], calls)
+        self.assertFalse(any(c[:2] == ["rex", "kill"] for c in calls))
+
+    def test_rex_never_closes_a_session(self):
+        self.use_rex()
+        for target in ("session:s9", "inquiry review"):
+            with self.subTest(target=target):
+                r, _ = self.run_rex("--execute", workspace=target)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("Rex sessions are never closed", r.stderr)
+                self.assert_rex_untouched()
+
+    def test_rex_defaults_to_the_current_tab(self):
+        self.use_rex()
+        self.cfg["rex_my_window"] = "window:t1"
+        r, out = self.run_rex(workspace=None)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(out["workspace_id"], "window:t1")
+
+    def test_rex_unrecorded_current_tab_prints_the_record_command(self):
+        # GET-5030: a tab opened by hand in a multi-tab session. Never fall back to the
+        # session; suggest recording the caller's own worktree for this tab.
+        self.use_rex(record=False)
+        self.cfg["rex_my_window"] = "window:t1"
+        r, _ = self.run_rex("--execute", workspace=None)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("window:t1", r.stderr)
+        self.assertIn("confirm with the user", r.stderr)
+        self.assertIn(f"register-session session:s9 {os.path.realpath(self.wt)} --window window:t1",
+                      r.stderr)
+        self.assert_rex_untouched()
+        # Running the printed command as-is makes the tab closable.
+        subprocess.run(["bash", "-c", r.stderr.strip().splitlines()[-1]],
+                       env=self.env, check=True, capture_output=True)
+        r, out = self.run_rex(workspace=None)
+        self.assertEqual((r.returncode, out["status"]), (0, "ready"), r.stderr)
+
+    def test_rex_printed_record_command_survives_spaces(self):
+        # C4: a legitimate checkout path with spaces must paste as one argument.
+        spaced = Path(self.temp.name) / "dir with spaces" / "wt b"
+        spaced.parent.mkdir()
+        git(self.repo, "worktree", "add", "-q", "-b", f"{self.branch}-sp", str(spaced))
+        self.use_rex(record=False)
+        self.cfg["rex_my_window"] = "window:t1"
+        r, _ = self.run_rex(workspace=None, cwd=spaced)
+        self.assertEqual(r.returncode, 1)
+        subprocess.run(["bash", "-c", r.stderr.strip().splitlines()[-1]],
+                       env=self.env, check=True, capture_output=True)
+        self.assertEqual(json.loads(self.record.read_text())["worktree"], os.path.realpath(spaced))
+
+    def test_rex_unrecorded_other_tab_doesnt_guess_a_worktree(self):
+        # The caller's cwd says nothing about a tab it isn't running in.
         self.use_rex(record=False)
         r, _ = self.run_rex("--execute")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("no recorded worktree", r.stderr)
+        self.assertIn("register-session session:s9 <WORKTREE> --window window:t1", r.stderr)
+        self.assertIn("append the worktree path", r.stderr)
         self.assert_rex_untouched()
 
     def test_rex_refuses_worktree_that_disagrees_with_the_record(self):
-        # R1: from worktree A, never remove A while ending session B (recorded for C).
+        # R1: from worktree A, never remove A while closing tab B (recorded for C).
         other = Path(self.temp.name) / "other-wt"
         git(self.repo, "worktree", "add", "-q", "-b", f"{self.branch}-other", str(other))
         self.use_rex(worktree=other, branch=f"{self.branch}-other")
@@ -562,32 +621,24 @@ class CloseWorkspaceTests(unittest.TestCase):
         r, _ = self.run_rex("--execute")
         self.assertEqual(r.returncode, 1)
         self.assertIn("main checkout", r.stderr)
-        self.assertFalse(any(c[:2] == ["rex", "kill"] for c in self.calls()))
+        self.assert_rex_untouched()
 
-    def test_rex_any_pane_but_an_idle_pi_blocks(self):
+    def test_rex_any_pane_in_the_tab_but_an_idle_pi_blocks(self):
         # R2: Rex can't see what a shell or non-pi pane runs, or an unsent draft.
+        # Busy panes in the session's other tabs don't count.
         self.use_rex()
         for state in ("working", "draft", "shell"):
             with self.subTest(state=state):
                 self.log.unlink(missing_ok=True)
-                self.cfg["rex_blocks"] = {"block:self": "working", "block:peer": state}
+                self.cfg["rex_tab_blocks"] = {"block:self": "working", "block:peer": state}
                 r, out = self.run_rex("--execute")
                 self.assertEqual(r.returncode, 3, r.stderr)
                 self.assertTrue(any("block:peer" in b for b in out["blockers"]), out["blockers"])
+                self.assertFalse(any("block:other" in b for b in out["blockers"]))
                 self.assert_rex_untouched()
 
-    def test_rex_execute_other_session_kills_then_unregisters(self):
-        self.use_rex()
-        r, out = self.run_rex("--execute")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(out["status"], "closed")
-        self.assertFalse(self.wt.exists())
-        self.assertFalse(self.record.exists())
-        rex_calls = [c for c in self.calls() if c[0] == "rex"]
-        self.assertEqual(rex_calls[-1], ["rex", "kill", "session:s9"])
-
-    def test_rex_failed_kill_keeps_record_and_a_rerun_finishes(self):
-        # T4: the worktree is gone but the session lives; the record must survive.
+    def test_rex_failed_close_keeps_record_and_a_rerun_finishes(self):
+        # T4: the worktree is gone but the tab lives; the record must survive.
         self.use_rex()
         self.cfg["rex_kill_fails"] = True
         r, out = self.run_rex("--execute")
@@ -595,9 +646,8 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.assertIsNone(out)  # no "closed" report
         self.assertIn("re-run to finish", r.stderr)
         self.assertFalse(self.wt.exists())
-        record = json.loads(self.record.read_text())
-        self.assertTrue(record["closing"])
-        # Re-run: checks panes again, ends the session, drops the record.
+        self.assertTrue(json.loads(self.record.read_text())["closing"])
+        # Re-run: checks panes again, closes the tab, drops the record.
         self.cfg["rex_kill_fails"] = False
         self.log.unlink()
         r, out = self.run_rex("--execute", cwd=self.repo)
@@ -605,8 +655,8 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.assertEqual(out["status"], "closed")
         self.assertIn("already removed", " ".join(out["notes"]))
         self.assertFalse(self.record.exists())
-        self.assertEqual([c for c in self.calls() if c[0] == "rex"][-1],
-                         ["rex", "kill", "session:s9"])
+        self.assertEqual(self.rex_calls()[-1],
+                         ["rex", "window", "close", "-s", "session:s9", "window:t1"])
 
     def test_rex_resume_honours_worktree_assertion(self):
         # U1: an interrupted close (worktree gone) must still refuse another --worktree.
@@ -619,33 +669,34 @@ class CloseWorkspaceTests(unittest.TestCase):
         r, _ = self.run_rex("--worktree", str(self.repo), "--execute", cwd=self.repo)
         self.assertEqual(r.returncode, 1)
         self.assertIn("doesn't match", r.stderr)
-        self.assertFalse(any(c[:2] == ["rex", "kill"] for c in self.calls()))
+        self.assertFalse(any(c[1:3] == ["window", "close"] for c in self.rex_calls()))
         self.assertTrue(json.loads(self.record.read_text())["closing"])
         # The recorded (now missing) path itself is accepted.
         r, out = self.run_rex("--worktree", str(self.wt), "--execute", cwd=self.repo)
         self.assertEqual((r.returncode, out["status"]), (0, "closed"), r.stderr)
 
-    def test_rex_own_session_failed_end_is_not_reported_closed(self):
-        # U3: the pre-kill report for our own session says "closing", not "closed".
+    def test_rex_own_tab_failed_close_is_not_reported_closed(self):
+        # U3: the pre-close report for our own tab says "closing", not "closed".
         self.use_rex()
-        self.cfg.update(rex_my_session="session:s9", rex_kill_fails=True)
+        self.cfg.update(rex_my_window="window:t1", rex_kill_fails=True)
         r, out = self.run_rex("--execute")
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(out["status"], "closing")
         self.assertIn("re-run to finish", r.stderr)
         self.assertTrue(json.loads(self.record.read_text())["closing"])
 
-    def test_rex_own_session_reports_before_ending_itself(self):
+    def test_rex_own_tab_reports_before_closing_itself(self):
         self.use_rex()
-        self.cfg["rex_my_session"] = "session:s9"
+        self.cfg["rex_my_window"] = "window:t1"
         r, out = self.run_rex("--execute")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(out["status"], "closing")
-        # Ending our own session ends this process, so the record (marked closing) is
-        # still there; the session id is never reused.
+        # Closing our own tab ends this process, so the record (marked closing) is
+        # still there; the window id is never reused.
         self.assertTrue(json.loads(self.record.read_text())["closing"])
-        self.assertEqual([c for c in self.calls() if c[0] == "rex"][-1],
-                         ["rex", "kill", "session:s9"])
+        self.assertEqual(self.rex_calls()[-1],
+                         ["rex", "window", "close", "-s", "session:s9", "window:t1"])
+
 
 if __name__ == "__main__":
     unittest.main()

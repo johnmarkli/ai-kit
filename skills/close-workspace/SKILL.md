@@ -1,6 +1,6 @@
 ---
 name: close-workspace
-description: Check a herdr worktree workspace or Rex session for outstanding work (uncommitted or unpushed changes, stashes, open PR with failing/pending CI or unresolved threads, busy agents, unfinished plans, open ticket) and stop if any; otherwise remove the worktree and local branch, then close the workspace / end the Rex session. Use when the user says "close this workspace", "clean up this workspace", "wrap up GET-1234", "we're done here", or asks to close off finished task workspaces. Requires herdr (HERDR_ENV=1) or Rex (REX_BLOCK).
+description: Check a herdr worktree workspace or Rex task tab for outstanding work (uncommitted or unpushed changes, stashes, open PR with failing/pending CI or unresolved threads, busy agents, unfinished plans, open ticket) and stop if any; otherwise remove the worktree and local branch, then close the herdr workspace / Rex tab (never a Rex session). Use when the user says "close this workspace", "close this tab", "clean up this workspace", "wrap up GET-1234", "we're done here", or asks to close off finished task workspaces. Requires herdr (HERDR_ENV=1) or Rex (REX_BLOCK).
 ---
 
 # Close Workspace
@@ -14,23 +14,21 @@ file. Your job is the judgment checks the script can't see, and the report.
 ## 0. Preconditions
 - `MUX=~/dev/ai-kit/skills/_shared/agent-mux.sh`; `bash "$MUX" backend` must print
   `herdr` or `rex`, else say so and stop.
-- Target: the current workspace (`bash "$MUX" workspace`) unless the user names one
-  (herdr: ID or label, resolve labels with `herdr workspace list`; Rex: session ID or
-  label, see `rex ls`, or a task tab's `window:…` ID). Several matches → ask.
-  **Rex, current workspace:** omit `--workspace`; the script then picks the current
-  tab if it's a recorded task tab, else the session. Passing the session ID would skip
-  the tab. For the judgment checks, the tab is `bash "$MUX" tab`.
-- **Rex** doesn't know a session's worktree, so `start-task-agent` records it per session
-  and the script only closes sessions with that record (`--worktree`, if given, must
-  match it). Other sessions are refused: tell the user to close them by hand, or record
-  one with `bash "$MUX" register-session <session> <worktree>` after confirming the pair.
-- **Rex tabs:** a task started in an existing session is a tab, recorded by its window
-  id. Target it with `--workspace window:…` (find it with `rex window ls -s <session>`,
-  matching the tab label; tabs can be moved between sessions, the ID still works); run
-  from inside that tab without `--workspace`, the script picks it by default.
-  Only that tab's panes are checked and only the tab is closed (`rex window close`);
-  the shared session stays. Ending a session that still holds task tabs is blocked.
-  A tab closed by hand leaves its record behind (harmless); remove it with
+- **herdr target:** the current workspace (`bash "$MUX" workspace`) unless the user names
+  one (ID or label; resolve labels with `herdr workspace list`). Several matches → ask.
+- **Rex target: a task tab, never a session.** Each task runs in a tab recorded with its
+  worktree at launch (`start-task-agent`). For the current task, omit `--workspace`: the
+  script uses the current tab (`bash "$MUX" tab`, also for the judgment checks). For
+  another, pass `--workspace window:…` (find it with `rex window ls -s <session>` by tab
+  label; the ID works even if the tab moved sessions). A session ID or label is refused.
+  Only the tab's panes are checked and only the tab is closed (`rex window close`); its
+  session stays, even if that was its last tab.
+- **Rex, unrecorded tab** (opened by hand, not by `start-task-agent`): the script stops
+  and prints the record command, suggesting the caller's own worktree when run from
+  inside that tab. Show the user the tab, worktree and branch; only after they confirm
+  the pair, run the printed `bash "$MUX" register-session <session> <worktree> --window
+  <tab>` and re-run the checks. Never guess a worktree for a tab you aren't running in.
+- A tab closed by hand leaves its record behind (harmless); remove it with
   `bash "$MUX" unregister-session window:…` if the user wants it tidied.
 - **Rex** can't see what a non-pi pane is running, so any other pane that isn't pi with
   an empty editor (plain shells included) blocks; the user closes those first.
@@ -52,6 +50,9 @@ Use `--gh-repo IndigoIO/project-indigo` for indigo. Exit 3 = blocked; JSON lists
 - open PR with failing/cancelled or still-running CI, or unresolved review threads
 - an open PR with no CI checks reported, or over 100 review threads (can't verify)
 - an agent in another pane of the workspace that's `working` or `blocked`
+- **Rex:** any process working in the worktree (its cwd is inside it) outside this tab
+  and this agent: an agent in another or moved tab, a dev server, an editor. Read from
+  the OS in one snapshot, so tab records or tab moves can't hide it.
 
 An open PR with green CI, resolved threads, and nothing local is **not** a blocker,
 but the local branch is kept until the PR closes (easy to resume). `notes` in the JSON
@@ -83,25 +84,24 @@ Treat each as a blocker when it applies:
   before acting, then
   removes the worktree (no `--force`), deletes the local branch only if the PR isn't
   open, it isn't checked out elsewhere, and it still points at the checked commit,
-  prunes remotes, and closes the workspace (Rex: `rex kill <session>`, or
-  `rex window close <window>` for a task tab) **last**. Temp dirs (`/tmp/<branch>`,
+  prunes remotes, and closes the workspace (Rex: `rex window close <tab>`) **last**. Temp dirs (`/tmp/<branch>`,
   `/tmp/<branch-with-dashes>`) are never deleted, since they can be shared across
   workspaces; they're listed in `notes`. Mention them to the user rather than
   deleting them yourself.
 
 ## 4. Report
 Give the closed workspace label, branch, PR (number + state), and what was removed.
-- **Closing your own workspace:** the final close (`herdr workspace close` / `rex kill` /
-  `rex window close`) ends this session,
-  so send the summary *before* running `--execute`, and make `--execute` your last
-  tool call. Under Rex its JSON then says `status: closing` (the session ends right
-  after); if ending fails, the script exits non-zero and a re-run finishes the close.
+- **Closing your own workspace/tab:** the final close (`herdr workspace close` /
+  `rex window close`) ends this agent, so send the summary *before* running
+  `--execute`, and make `--execute` your last tool call. Under Rex its JSON then says
+  `status: closing` (the tab closes right after); if closing fails, the script exits
+  non-zero and a re-run finishes the close.
 - **On failure** (e.g. `git worktree remove` refuses): report the error and the state
   left behind. Don't retry with `--force`, `rm -rf` the worktree, or close the
   workspace by hand.
 
 ## Rules
 - Never use `--force`, `git branch -D` outside the script, `herdr workspace close
-  --group`, `rex kill` / `rex window close` by hand, or manual `rm -rf` of a worktree to get past a blocker.
+  --group`, `rex kill` (never end a Rex session) / `rex window close` by hand, or manual `rm -rf` of a worktree to get past a blocker.
 - Only close workspaces the user asked to close.
 - No PHI or secrets in the report; refer to IDs.

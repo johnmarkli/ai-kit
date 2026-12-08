@@ -92,6 +92,12 @@ inquiry → pre-appointment (MRR + HOI) → appointment (exam) → post-appointm
    the `code-review` skill locally instead; don't block the PR on it.
 6. Never merge without explicit approval. When done, `/skill:close-workspace`.
 
+### Task worktrees and tabs
+Open a parallel task's worktree + herdr workspace / Rex tab only with `/skill:start-task-agent`;
+after a crash, relaunch it with `start-task-agent.sh --resume <worktree>`. Never hand-roll
+`git worktree add` + `rex window new` (unrecorded tabs can't be closed by close-workspace).
+Under Rex, close a task's tab, never a session.
+
 ### Merging without breaking stacked PRs
 - Merge with `gh pr merge <n> --repo IndigoIO/project-indigo --squash` — **never
   `--delete-branch`** (overrides `pr-cycle`). The repo auto-deletes merged head

@@ -9,19 +9,18 @@
 #   agent-mux.sh self                           # current pane id
 #   agent-mux.sh split-left --cwd DIR -- CMD... # new pane left of self, no focus change,
 #                                               # runs CMD in a shell; prints new pane id
-#   agent-mux.sh new-session --label L --cwd DIR [--focus] -- CMD...
-#                                               # Rex only: new session running CMD;
-#                                               # prints {workspace_id, pane_id} JSON
-#   agent-mux.sh new-tab --session S --label L --cwd DIR [--focus] -- CMD...
-#                                               # Rex only: new tab named L in existing
-#                                               # session S running CMD; prints
-#                                               # {workspace_id, window_id, pane_id} JSON
-#   agent-mux.sh launch-command [--session S] --label L --cwd DIR -- CMD...
-#                                               # Rex only: print that new-session (or,
-#                                               # with --session, new-tab) command
+#   agent-mux.sh new-session --label L --cwd DIR [--worktree WT] [--focus] -- CMD...
+#   agent-mux.sh new-tab --session S --label L --cwd DIR [--worktree WT] [--focus] -- CMD...
+#                                               # Rex only: new session (or tab in session
+#                                               # S) named L running CMD; with --worktree,
+#                                               # records the tab as WT's task tab and only
+#                                               # then starts CMD (refused: CMD never runs,
+#                                               # exit 1). Prints
+#                                               # {workspace_id, window_id, pane_id, recorded}
 #   agent-mux.sh run PANE CMDLINE               # type CMDLINE + Enter into PANE's shell
 #   agent-mux.sh read PANE [--lines N]          # recent unwrapped output (default 600)
 #   agent-mux.sh status PANE                    # idle|working|blocked|done|unknown|gone
+#                                               # (Rex: remote = pane on another host)
 #   agent-mux.sh wait PANE [--timeout MS]       # until not working; prints final status
 #   agent-mux.sh prompt PANE FILE [--wait MS]   # submit FILE's text as one prompt
 #   agent-mux.sh keys PANE KEY...               # press keys (e.g. down enter)
@@ -30,17 +29,18 @@
 #   agent-mux.sh label PANE TEXT                # set a pane's label
 #   agent-mux.sh workspace                      # current workspace / Rex session id
 #   agent-mux.sh tab                            # Rex only: current tab (window) id
+#   agent-mux.sh worktree-users WT [--self PID] [--tree PID]...
+#                                               # processes working in WT (JSON), from the OS
+#   agent-mux.sh retire-tab W                   # Rex only: close a task's old tab (locked)
 #   agent-mux.sh tab-session WINDOW             # Rex only: session holding that tab
-#   agent-mux.sh close-workspace WORKSPACE      # close a workspace / end a Rex session,
-#                                               # or close a Rex tab (window:… id)
-#   agent-mux.sh register-session SESSION WORKTREE [--window W] |
-#                register-session ID --closing | session-record ID | unregister-session ID |
-#                tab-records SESSION            # Rex only: session (or tab) -> worktree+branch
-#                                               # records; ID is a session or window id.
-#                                               # Tab records are only removed explicitly.
+#                                               # (exit 1: no such tab; 2: can't tell)
+#   agent-mux.sh close-workspace WORKSPACE      # close a herdr workspace, or a Rex tab
+#                                               # (window:… id; Rex sessions are never closed)
+#   agent-mux.sh register-session SESSION WORKTREE --window W [--unused PID] | register-session W --closing |
+#                session-record (W | --worktree WT) | unregister-session W
+#                                               # Rex only: task tab -> worktree+branch records
 #
-# WORKSPACE for panes / close-workspace may be a Rex window id: the task then lives in
-# one tab of a shared session, and only that tab is inspected or closed.
+# WORKSPACE for panes may be a Rex window id: only that tab's panes are listed.
 #
 # Rex has no agent detection. A pane counts as pi only while its terminal title
 # starts with "π" and the process that set that title is still running; pi's live
@@ -93,6 +93,25 @@ rex_launch() {
   REX_LAUNCH=(--interactive -- bash -c '"$@"; exec "${SHELL:-/bin/bash}" -il' agent-mux "$@")
 }
 
+# Like rex_launch, but CMD starts only once the launcher creates GATE/ok (the tab was
+# recorded for its worktree). GATE/no, or no answer within 30s, leaves just a shell, so
+# a tab whose record was refused never runs an agent outside cleanup's checks.
+rex_launch_gated() {
+  local gate="$1"; shift
+  REX_LAUNCH=(--interactive -- bash -c '
+g=$1; shift; go=
+echo $$ > "$g/pid"
+for _ in $(seq 1 300); do
+  if [ -e "$g/ok" ]; then go=1; break; fi
+  [ -e "$g/no" ] && break
+  sleep 0.1
+done
+rm -rf "$g"
+if [ -n "$go" ]; then "$@"
+else echo "agent-mux: not started: this tab was not recorded for its worktree (see the launcher output)" >&2; fi
+exec "${SHELL:-/bin/bash}" -il' agent-mux "$gate" "$@")
+}
+
 rex_screen() { rexb "$1" capture --unwrap --trim 2>/dev/null; }
 
 # "<session>\t<window>" for every Rex tab; fails unless every session's tabs were listed
@@ -111,9 +130,10 @@ rex_all_windows() {
 
 # Session that currently holds a Rex window (tab). Rex resolves a bare window id only
 # inside the caller's session, and tabs can move (rex window move --to), so search all.
+# Returns 1 if the tab is in no session, 2 if the tabs couldn't all be listed.
 rex_window_session() {
   local all
-  all="$(rex_all_windows)" || return 1
+  all="$(rex_all_windows)" || return 2
   awk -F'\t' -v w="$1" '$2 == w { print $1; found = 1; exit } END { exit !found }' <<<"$all"
 }
 
@@ -207,10 +227,47 @@ rex_ui_state() {
   fi
 }
 
-# rex_state PANE [editor-only NEEDLE]: raw UI state, or unknown/gone when pi isn't running.
+# "pid<TAB>ppid<TAB>command<TAB>cwd" for every process this user can see, from one
+# snapshot of the OS (not Rex): Linux /proc, else lsof. Fails if it can't list them.
+proc_table() {
+  if [[ -r /proc/self/cwd ]]; then
+    local d pid cwd stat
+    for d in /proc/[0-9]*; do
+      pid="${d#/proc/}"
+      cwd="$(readlink "$d/cwd" 2>/dev/null)" || continue
+      stat="$(cat "$d/stat" 2>/dev/null)" || continue
+      # comm may hold spaces and ")": the fields after the last ") " are reliable.
+      printf '%s\t%s\t%s\t%s\n' "$pid" "$(awk '{print $2}' <<<"${stat##*) }")" \
+        "$(cat "$d/comm" 2>/dev/null)" "$cwd"
+    done
+  else
+    command -v lsof >/dev/null || return 1
+    local out
+    out="$(lsof -a -d cwd -FpRcn 2>/dev/null)" || return 1
+    awk '
+      /^p/ { if (pid != "") print pid "\t" ppid "\t" cmd "\t" cwd; pid = substr($0, 2); ppid = cmd = cwd = "" }
+      /^R/ { ppid = substr($0, 2) } /^c/ { cmd = substr($0, 2) } /^n/ { cwd = substr($0, 2) }
+      END { if (pid != "") print pid "\t" ppid "\t" cmd "\t" cwd }' <<<"$out"
+  fi
+}
+
+# rex_pi_running checks the pane's process with this machine's ps, which only means
+# something when the Rex server is local (unix socket, not ssh:// or https://) and the
+# pane runs on the server's host. Fails for panes on another host.
+rex_pane_local() {
+  local who bh
+  who="$(rex whoami --json 2>/dev/null)" || return 1
+  [[ "$(jq -r '.endpoint // ""' <<<"$who")" == unix://* ]] || return 1
+  bh="$(rex block inspect -s "$1" "$1" --json 2>/dev/null | jq -r '.block.host_id // ""')" || return 1
+  [[ -n "$bh" && "$bh" = "$(jq -r '.host_id // ""' <<<"$who")" ]]
+}
+
+# rex_state PANE [editor-only NEEDLE]: raw UI state, unknown/gone when pi isn't
+# running, or remote when the pane is on another host (pi can't be verified).
 rex_state() {
   local screen
   screen="$(rex_screen "$1")" || { echo gone; return; }
+  rex_pane_local "$1" || { echo remote; return; }
   rex_pi_running "$1" || { echo unknown; return; }
   rex_ui_state "${2:-}" "${3:-}" <<<"$screen"
 }
@@ -285,79 +342,76 @@ case "$sub" in
         jq -er --arg p "$parent" '[.block_ids[] | select(. != $p)][0]' <<<"$out" ;;
     esac ;;
 
-  new-session)
-    [[ "$BACKEND" = rex ]] || die "new-session: herdr callers create workspaces with 'herdr worktree create'"
-    label="" cwd="$PWD" focus=0
+  new-session|new-tab)
+    # Rex only. new-session: new session named L; new-tab: tab named L in session S.
+    # With --worktree, the tab is recorded as that task's (see register-session), so
+    # every task launch is closable by close-workspace.
+    [[ "$BACKEND" = rex ]] || die "$sub: Rex only (herdr callers use 'herdr worktree create')"
+    session="" label="" cwd="$PWD" focus=0 wt=""
     while [[ $# -gt 0 && "$1" != -- ]]; do
       case "$1" in
+        --session) [[ "$sub" = new-tab ]] || die "new-session: unknown argument: $1"
+                   session="$2"; shift 2 ;;
         --label) label="$2"; shift 2 ;;
         --cwd) cwd="$2"; shift 2 ;;
+        --worktree) wt="$2"; shift 2 ;;
         --focus) focus=1; shift ;;
-        *) die "new-session: unknown argument: $1" ;;
+        *) die "$sub: unknown argument: $1" ;;
       esac
     done
     [[ "${1:-}" = -- ]] && shift
-    [[ -n "$label" && $# -gt 0 ]] || die "new-session: --label and a command are required"
-    rex_launch "$@"
-    out="$(rex new "$label" -c "$cwd" --json "${REX_LAUNCH[@]}")"
-    sid="$(jq -er '.session_id' <<<"$out")"
-    pane="$(jq -er '.initial_windows[0].block_ids[0]' <<<"$out")"
-    if [[ $focus = 1 ]]; then
-      rex do session.select session_id="$sid" >/dev/null 2>&1 ||
-        echo "agent-mux: could not focus $sid (Rex Remote Control off?)" >&2
+    [[ -n "$label" && $# -gt 0 ]] || die "$sub: --label and a command are required"
+    [[ "$sub" = new-session || -n "$session" ]] || die "new-tab: --session is required"
+    # Check the worktree before opening anything, so a bad one can't leave a stray tab.
+    if [[ -n "$wt" ]]; then
+      git -C "$wt" symbolic-ref --short -q HEAD >/dev/null || die "$sub: not a worktree on a branch: $wt"
+      # The launch gate and the worktree-in-use checks only see this machine.
+      [[ "$(rex whoami --json 2>/dev/null | jq -r '.endpoint // ""')" == unix://* ]] ||
+        die "$sub: task launches (--worktree) need the local Rex server, not a remote one"
     fi
-    jq -n --arg ws "$sid" --arg pane "$pane" '{workspace_id:$ws, pane_id:$pane}' ;;
-
-  new-tab)
-    [[ "$BACKEND" = rex ]] || die "new-tab: Rex only"
-    session="" label="" cwd="$PWD" focus=0
-    while [[ $# -gt 0 && "$1" != -- ]]; do
-      case "$1" in
-        --session) session="$2"; shift 2 ;;
-        --label) label="$2"; shift 2 ;;
-        --cwd) cwd="$2"; shift 2 ;;
-        --focus) focus=1; shift ;;
-        *) die "new-tab: unknown argument: $1" ;;
-      esac
-    done
-    [[ "${1:-}" = -- ]] && shift
-    [[ -n "$session" && -n "$label" && $# -gt 0 ]] ||
-      die "new-tab: --session, --label and a command are required"
-    sid="$(rex session inspect "$session" --json | jq -er '.session_id')" ||
-      die "new-tab: no such Rex session: $session"
-    rex_launch "$@"
-    fl=(--focus=false); [[ $focus = 0 ]] || fl=()
-    out="$(rex window new "$label" -s "$sid" -c "$cwd" --json ${fl[@]+"${fl[@]}"} "${REX_LAUNCH[@]}")"
-    win="$(jq -er '.window_id' <<<"$out")"
-    pane="$(jq -er '.block_ids[0]' <<<"$out")"
-    if [[ $focus = 1 ]]; then
-      rex do session.select session_id="$sid" >/dev/null 2>&1 ||
-        echo "agent-mux: could not focus $sid (Rex Remote Control off?)" >&2
-    fi
-    jq -n --arg ws "$sid" --arg win "$win" --arg pane "$pane" \
-      '{workspace_id:$ws, window_id:$win, pane_id:$pane}' ;;
-
-  launch-command)
-    # Prints the shell command new-session / new-tab would run, for users to paste on recovery.
-    [[ "$BACKEND" = rex ]] || die "launch-command: Rex only"
-    session="" label="" cwd="$PWD"
-    while [[ $# -gt 0 && "$1" != -- ]]; do
-      case "$1" in
-        --session) session="$2"; shift 2 ;;
-        --label) label="$2"; shift 2 ;;
-        --cwd) cwd="$2"; shift 2 ;;
-        *) die "launch-command: unknown argument: $1" ;;
-      esac
-    done
-    [[ "${1:-}" = -- ]] && shift
-    [[ -n "$label" && $# -gt 0 ]] || die "launch-command: --label and a command are required"
-    rex_launch "$@"
-    if [[ -n "$session" ]]; then
-      printf -v line '%q ' rex window new "$label" -s "$session" -c "$cwd" "${REX_LAUNCH[@]}"
+    gate=""
+    if [[ -n "$wt" ]]; then
+      gate="$(mktemp -d)" || die "$sub: couldn't create the launch gate"
+      trap '[[ -e "$gate/ok" || -e "$gate/no" ]] || touch "$gate/no" 2>/dev/null' EXIT
+      rex_launch_gated "$gate" "$@"
     else
-      printf -v line '%q ' rex new "$label" -c "$cwd" "${REX_LAUNCH[@]}"
+      rex_launch "$@"
     fi
-    echo "${line% }" ;;
+    if [[ "$sub" = new-tab ]]; then
+      sid="$(rex session inspect "$session" --json | jq -er '.session_id')" ||
+        die "new-tab: no such Rex session: $session"
+      fl=(--focus=false); [[ $focus = 0 ]] || fl=()
+      out="$(rex window new "$label" -s "$sid" -c "$cwd" --json ${fl[@]+"${fl[@]}"} "${REX_LAUNCH[@]}")"
+      win="$(jq -er '.window_id' <<<"$out")"
+      pane="$(jq -er '.block_ids[0]' <<<"$out")"
+    else
+      # Name the first tab too, so the task's tab is findable by label in either path.
+      out="$(rex new "$label" --window "$label" -c "$cwd" --json "${REX_LAUNCH[@]}")"
+      sid="$(jq -er '.session_id' <<<"$out")"
+      win="$(jq -er '.initial_windows[0].window_id' <<<"$out")"
+      pane="$(jq -er '.initial_windows[0].block_ids[0]' <<<"$out")"
+    fi
+    if [[ $focus = 1 ]]; then
+      rex do session.select session_id="$sid" >/dev/null 2>&1 ||
+        echo "agent-mux: could not focus $sid (Rex Remote Control off?)" >&2
+    fi
+    recorded=false
+    if [[ -n "$wt" ]]; then
+      # The tab's wrapper reports its pid: everything under it is this tab's own.
+      for _ in $(seq 1 100); do [[ -s "$gate/pid" ]] && break; sleep 0.1; done
+      tab_pid="$(cat "$gate/pid" 2>/dev/null || true)"
+      [[ "$tab_pid" =~ ^[0-9]+$ ]] || { touch "$gate/no"; die "$sub: tab $win didn't start its launcher; its agent was not started"; }
+      # Claim the worktree for this tab, under the records lock, only if nothing else
+      # works in it (e.g. a competing launch's tab); then let its command start.
+      if bash "$0" register-session "$sid" "$wt" --window "$win" --unused "$tab_pid"; then
+        recorded=true; touch "$gate/ok"
+      else
+        touch "$gate/no"
+        die "$sub: tab $win opened, but recording it for $wt was refused (above), so its agent was not started. Fix that, then close the tab and relaunch."
+      fi
+    fi
+    jq -n --arg ws "$sid" --arg win "$win" --arg pane "$pane" --argjson rec "$recorded" \
+      '{workspace_id:$ws, window_id:$win, pane_id:$pane, recorded:$rec}' ;;
 
   run)
     [[ $# -eq 2 ]] || die "run: PANE CMDLINE required"
@@ -404,6 +458,8 @@ case "$sub" in
         # atomic, so check again before pressing Enter.
         s="$(rex_state "$pane")"
         [[ "$s" != draft ]] || die "prompt: $pane has unsent text in its editor; inspect it before sending"
+        [[ "$s" != remote ]] ||
+          die "prompt: $pane is on another Rex host; can't verify pi is running there, so nothing was sent"
         [[ "$s" = idle ]] || die "prompt: $pane is $s, not idle; inspect it before sending"
         # Bracketed paste keeps newlines inside one prompt instead of submitting early.
         { printf '\033[200~'; cat -- "$file"; printf '\033[201~'; } | rexb "$pane" send
@@ -452,7 +508,7 @@ case "$sub" in
                    jq -r --arg self "$me" '.blocks[] | select(.block_id != $self
                      and (.creator_name == "com.superlogical.terminal")) | .block_id'); do
           s="$(rex_status "$b")"
-          [[ "$s" = unknown || "$s" = gone ]] && continue
+          [[ "$s" = unknown || "$s" = gone || "$s" = remote ]] && continue
           jq -nc --arg p "$b" --arg s "$s" '{pane_id:$p, agent:"pi", agent_status:$s, cwd:null}'
         done | jq -sc '.' ;;
     esac ;;
@@ -474,9 +530,52 @@ case "$sub" in
     [[ "$BACKEND" = rex ]] || die "tab: Rex only"
     rex block inspect -s "$REX_BLOCK" "$REX_BLOCK" --json | jq -er '.block.window_id' ;;
 
+  worktree-users)
+    # Processes working in WT (cwd inside it), as JSON [{pid, command, cwd}], from one
+    # OS snapshot: unlike tab records it sees moved tabs, other terminals, dev servers.
+    # --self PID skips PID's ancestors (the calling agent); --tree PID skips PID and
+    # everything under it (the caller's own commands, a pane being closed).
+    wt="$(cd "${1:?worktree-users: WORKTREE required}" && pwd -P)" || die "no such worktree: $1"
+    # lsof escapes backslashes and unprintable bytes in paths (a\\b, \xNN); rather than
+    # decode that, refuse such paths: "can't tell" must never read as "unused".
+    [[ "$wt" != *\\* && "$wt" != *[^[:print:]]* ]] ||
+      die "worktree-users: can't reliably match a path with backslashes or control characters: $wt"
+    shift; selfs=() trees=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --self) selfs+=("$2"); shift 2 ;;
+        --tree) trees+=("$2"); shift 2 ;;
+        *) die "worktree-users: unknown argument: $1" ;;
+      esac
+    done
+    table="$(proc_table)" || die "worktree-users: can't list processes (needs /proc or lsof)"
+    # A listing that misses this very process can't be trusted to show the others.
+    awk -F'\t' -v me="$$" '$1 == me { found = 1 } END { exit !found }' <<<"$table" ||
+      die "worktree-users: the process list looks incomplete (this process is missing from it)"
+    # Paths go in via ENVIRON: awk -v would expand backslash escapes in them.
+    WT="$wt" awk -F'\t' -v selfs="${selfs[*]-}" -v trees="${trees[*]-}" '
+      { parent[$1] = $2; cmd[$1] = $3; cwd[$1] = $4; order[n++] = $1 }
+      END {
+        wt = ENVIRON["WT"]
+        split(selfs, a, " "); for (i in a) for (p = parent[a[i]]; p != "" && p != 0 && !(p in skip); p = parent[p]) skip[p] = 1
+        split(trees, t, " "); for (i in t) root[t[i]] = 1
+        for (i = 0; i < n; i++) {
+          pid = order[i]
+          if (pid in skip || !(cwd[pid] == wt || index(cwd[pid], wt "/") == 1)) continue
+          under = 0; for (p = pid; p != "" && p != 0; p = parent[p]) if (p in root) { under = 1; break }
+          if (!under) print pid "\t" cmd[pid] "\t" cwd[pid]
+        }
+      }' <<<"$table" |
+      jq -Rsc '[split("\n")[] | select(. != "") | split("\t") | {pid: (.[0] | tonumber), command: .[1], cwd: .[2]}]' ;;
+
   tab-session)
     [[ "$BACKEND" = rex ]] || die "tab-session: Rex only"
-    rex_window_session "${1:?tab-session: WINDOW required}" || die "no such Rex window: $1" ;;
+    rc=0; rex_window_session "${1:?tab-session: WINDOW required}" || rc=$?
+    case $rc in
+      0) ;;
+      1) die "no such Rex window: $1" ;;
+      *) echo "agent-mux: couldn't list every Rex tab to find $1" >&2; exit 2 ;;
+    esac ;;
 
   panes)
     # All panes in a workspace (default: this one), including this pane, as JSON:
@@ -511,23 +610,25 @@ case "$sub" in
               def opt: if . == "" then null else . end;
               ($raw | if . == "draft" then "idle" else . end) as $s
               | {pane_id:$p, label:($l | opt), cwd:null,
-                 agent:(if $s == "unknown" or $s == "gone" then null else "pi" end),
-                 agent_status:(if $s == "unknown" or $s == "gone" then null else $s end),
+                 agent:(if $s == "unknown" or $s == "gone" or $s == "remote" then null else "pi" end),
+                 agent_status:(if $s == "unknown" or $s == "gone" or $s == "remote" then null else $s end),
                  state:$raw, title:($t | opt)}'
           done | jq -sc '.' ;;
     esac ;;
 
-  register-session|session-record|unregister-session|tab-records)
-    # Rex doesn't know which worktree a session was created for, so start-task-agent
-    # records {session, worktree, branch} here and close-workspace refuses sessions
-    # without a matching record. A task started as a tab in a shared session is keyed
-    # by its window id instead, and the record also names the window.
+  register-session|session-record|unregister-session|retire-tab)
+    # Rex doesn't know which worktree a tab was opened for, so task launches
+    # (new-session/new-tab --worktree) record {session, window, worktree, branch} per
+    # tab here, keyed by window id, and close-workspace closes only recorded tabs.
+    # A worktree has at most one tab: a relaunch moves its record to the new tab.
+    # Records are never pruned automatically (Rex can't list every tab atomically, so
+    # a tab moved mid-scan would look gone); close-workspace removes them, and
+    # leftovers from tabs closed by hand are harmless (unregister-session to tidy).
     # The folder must be private and ours (no symlinks).
     [[ "$BACKEND" = rex ]] || die "$sub: Rex only"
-    sid="${1:?$sub: SESSION required}"
+    id="${1:?$sub: ID required}"
     parent="${XDG_STATE_HOME:-$HOME/.local/state}/ai-kit"
     reg_dir="$parent/rex-sessions"
-    reg="$reg_dir/${sid//[^A-Za-z0-9._-]/_}.json"
     [[ ! -L "$parent" && ! -L "$reg_dir" ]] ||
       die "session records folder isn't a real directory owned by you: $reg_dir"
     if [[ "$sub" = register-session ]]; then (umask 077; mkdir -p "$reg_dir"); fi
@@ -537,72 +638,115 @@ case "$sub" in
       [[ -n "$(find "$reg_dir" -maxdepth 0 -perm 700)" ]] ||
         die "session records folder isn't private (0700): $reg_dir"
     fi
+    if [[ "$sub" = session-record && "$id" = --worktree ]]; then
+      # The record (tab) a worktree's task was last launched in.
+      wt="$(cd "${2:?session-record: --worktree needs a path}" && pwd -P)" || die "no such worktree: $2"
+      for f in "$reg_dir"/window_*.json; do
+        [[ -f "$f" && ! -L "$f" ]] || continue
+        jq -ec --arg w "$wt" 'select(.worktree == $w)' "$f" 2>/dev/null && exit 0
+      done
+      die "no recorded tab for $wt"
+    fi
+    win="$id"
+    unused=""
+    if [[ "$sub" = register-session && "${2:-}" != --closing ]]; then
+      [[ "$id" == session:* ]] || die "register-session: SESSION must be a session id: $id"
+      [[ "${3:-}" = --window && -n "${4:-}" ]] ||
+        die "register-session: --window WINDOW required (Rex tasks are recorded by tab)"
+      win="$4"
+      if [[ "${5:-}" = --unused ]]; then
+        unused="${6:?register-session: --unused needs the new tab pid}"
+        [[ "$unused" =~ ^[0-9]+$ ]] || die "register-session: not a pid: $unused"
+      fi
+    fi
+    [[ "$win" == window:* ]] ||
+      die "$sub: Rex tasks are recorded by tab (window:… id), not by session: $win"
+    reg="$reg_dir/${win//[^A-Za-z0-9._-]/_}.json"
     [[ ! -L "$reg" ]] || die "session record is a symlink: $reg"
+    if [[ "$sub" != session-record ]]; then
+      # Serialize changes: two registrations (e.g. competing resumes) must not both
+      # see "no owner" and publish separate bindings for one worktree.
+      lock="$reg_dir/.lock" locked=0
+      for _ in $(seq 1 50); do
+        if mkdir "$lock" 2>/dev/null; then locked=1; break; fi
+        sleep 0.1
+      done
+      [[ $locked = 1 ]] ||
+        die "session records are locked ($lock); if no registration is running, remove it"
+      trap 'rmdir "$lock" 2>/dev/null' EXIT
+    fi
     case "$sub" in
       register-session)
-        # --closing marks a close in progress (worktree may be gone), see close-workspace.
-        closing=false; [[ "${2:-}" != --closing ]] || closing=true
-        win=""
-        if [[ "${3:-}" = --window ]]; then
-          win="${4:?register-session: --window needs a window id}"
-          [[ "$win" == window:* ]] || die "register-session: not a window id: $win"
-          reg="$reg_dir/${win//[^A-Za-z0-9._-]/_}.json"
-          [[ ! -L "$reg" ]] || die "session record is a symlink: $reg"
-        fi
-        if [[ $closing = true ]]; then
-          rec="$(jq -c --arg s "$sid" 'select(.session_id == $s or .window_id == $s)' "$reg" 2>/dev/null)" ||
-            die "no record to mark closing for $sid"
-          [[ -n "$rec" ]] || die "no record to mark closing for $sid"
+        if [[ "${2:-}" = --closing ]]; then
+          # Marks a close in progress (worktree may be gone), see close-workspace.
+          rec="$(jq -c --arg w "$win" 'select(.window_id == $w)' "$reg" 2>/dev/null)" ||
+            die "no record to mark closing for $win"
+          [[ -n "$rec" ]] || die "no record to mark closing for $win"
           new="$(jq -c '. + {closing: true}' <<<"$rec")"
         else
           wt="$(cd "${2:?register-session: WORKTREE required}" && pwd -P)" || die "no such worktree: $2"
           branch="$(git -C "$wt" symbolic-ref --short -q HEAD)" || die "worktree has no branch: $wt"
           if [[ -e "$reg" ]]; then
-            key="${win:-$sid}"
             old="$(jq -r '.worktree // ""' "$reg" 2>/dev/null)"
-            [[ "$old" = "$wt" ]] || die "$key is already recorded for another worktree: $old"
+            [[ "$old" = "$wt" ]] || die "$win is already recorded for another worktree: $old"
             old_branch="$(jq -r '.branch // ""' "$reg" 2>/dev/null)"
             [[ "$old_branch" = "$branch" ]] ||
-              die "$key is already recorded for branch $old_branch, not $branch"
+              die "$win is already recorded for branch $old_branch, not $branch"
             exit 0   # same binding: keep the record as is (including a closing mark)
           fi
-          # Drop records of sessions that no longer exist, but only with a complete
-          # session list (an unreachable server must not look like "all gone").
-          # Tab records are never pruned here: Rex can't list every tab atomically, and
-          # a tab moved mid-scan would look gone. close-workspace removes them; leftovers
-          # from tabs closed by hand are harmless (unregister-session window:… to tidy).
-          if live="$(rex ls --json 2>/dev/null | jq -er '[.sessions[].session_id] | join("\n")')"; then
-            for f in "$reg_dir"/*.json; do
-              [[ -f "$f" && ! -L "$f" ]] || continue
-              [[ -z "$(jq -r '.window_id // ""' "$f" 2>/dev/null)" ]] || continue
-              other="$(jq -r '.session_id // ""' "$f" 2>/dev/null)"
-              [[ -z "$other" ]] || grep -qxF -- "$other" <<<"$live" || rm -f "$f"
-            done
+          # --unused (task launches): claim the worktree only if nothing but the new tab
+          # (process tree under PID) and its launchers works in it. Checked under the
+          # lock, so two competing launches can't both pass: the first one's tab is
+          # already in the worktree when the second checks.
+          if [[ -n "$unused" ]]; then
+            users="$(bash "$0" worktree-users "$wt" --self $$ --tree $$ --tree "$unused")" ||
+              die "can't check what's working in $wt; nothing recorded"
+            [[ "$users" = "[]" ]] ||
+              die "$wt is in use by: $(jq -r 'map("\(.pid) \(.command)") | join(", ")' <<<"$users"); not recorded"
           fi
-          new="$(jq -nc --arg s "$sid" --arg win "$win" --arg w "$wt" --arg b "$branch" \
-                 '{session_id:$s} + (if $win == "" then {} else {window_id:$win} end)
-                  + {worktree:$w, branch:$b, created_at:(now | todate)}')"
+          # One tab per worktree: a relaunch moves the record to its new tab. Records only
+          # say which tab to close; whether the worktree is still in use is checked from
+          # the processes working in it (worktree-users), not from records or tab scans.
+          replaced=()
+          for f in "$reg_dir"/window_*.json; do
+            [[ -f "$f" && ! -L "$f" && "$f" != "$reg" ]] || continue
+            [[ "$(jq -r '.worktree // ""' "$f" 2>/dev/null)" = "$wt" ]] || continue
+            ow="$(jq -r '.window_id // ""' "$f")"
+            old_branch="$(jq -r '.branch // ""' "$f" 2>/dev/null)"
+            [[ "$old_branch" = "$branch" ]] ||
+              die "$wt is recorded for branch $old_branch in tab $ow, not $branch"
+            [[ "$(jq -r '.closing // false' "$f")" != true ]] ||
+              die "$wt is being closed (tab $ow); finish that close-workspace first"
+            replaced+=("$f")
+          done
+          new="$(jq -nc --arg s "$id" --arg win "$win" --arg w "$wt" --arg b "$branch" \
+                 '{session_id:$s, window_id:$win, worktree:$w, branch:$b, created_at:(now | todate)}')"
         fi
-        tmp="$(mktemp "$reg_dir/.record.XXXXXX")"
-        printf '%s\n' "$new" > "$tmp" && mv -f "$tmp" "$reg" ;;
+        # Publish the new record before dropping the one it replaces, so a failure
+        # never leaves the worktree unrecorded.
+        tmp="$(mktemp "$reg_dir/.record.XXXXXX")" || die "couldn't stage the record for $win"
+        { printf '%s\n' "$new" > "$tmp" && mv -f "$tmp" "$reg"; } ||
+          { rm -f "$tmp"; die "couldn't write the record for $win"; }
+        for f in ${replaced[@]+"${replaced[@]}"}; do
+          echo "agent-mux: moved the record for $wt from $(jq -r '.window_id' "$f") to $win" >&2
+          rm -f "$f"
+        done ;;
       session-record)
-        [[ -r "$reg" ]] || die "no recorded worktree for $sid"
-        # A session's own record has no window; a tab's is keyed by its window id.
-        jq -ec --arg s "$sid" 'select((.session_id == $s and (.window_id // "") == "")
-                                       or .window_id == $s)' "$reg" ||
-          die "no recorded worktree for $sid" ;;
+        [[ -r "$reg" ]] || die "no recorded worktree for $win"
+        jq -ec --arg w "$win" 'select(.window_id == $w)' "$reg" || die "no recorded worktree for $win" ;;
       unregister-session) rm -f "$reg" ;;
-      tab-records)
-        # Records of task tabs currently inside SESSION (as a JSON array), by its live
-        # tab list rather than the recorded session: tabs can be moved between sessions.
-        wins="$(rex window ls -s "$sid" --json | jq -er '[.windows[].window_id] | join("\n")')" ||
-          die "tab-records: couldn't list tabs of $sid"
-        for f in "$reg_dir"/window_*.json; do
-          [[ -f "$f" && ! -L "$f" ]] || continue
-          ow="$(jq -r '.window_id // ""' "$f" 2>/dev/null)"
-          [[ -n "$ow" ]] && grep -qxF -- "$ow" <<<"$wins" || continue
-          jq -c '.' "$f"
-        done | jq -sc '.' ;;
+      retire-tab)
+        # Close a task's previous tab for a relaunch, under the records lock so a
+        # close-workspace can't mark it closing in between. Never stops a pi that's
+        # busy, in a dialog, holding unsent text, or unverifiable.
+        if [[ -e "$reg" ]] && [[ "$(jq -r '.closing // false' "$reg")" = true ]]; then
+          die "tab $win is being closed by close-workspace; finish that first. Nothing changed"
+        fi
+        busy="$(bash "$0" panes "$win" | jq -r '.[] | select(.state == "working" or .state == "blocked"
+                 or .state == "draft" or .state == "remote") | "\(.pane_id) (\(.state))"')" ||
+          die "couldn't inspect tab $win"
+        [[ -z "$busy" ]] || die "tab $win has a pi that's busy or holds unsent text: $busy; nothing changed"
+        bash "$0" close-workspace "$win" ;;
     esac ;;
 
   close-workspace)
@@ -610,12 +754,10 @@ case "$sub" in
     case "$BACKEND" in
       herdr) herdr workspace close "$1" >/dev/null ;;
       rex)
-        if [[ "$1" == window:* ]]; then
-          wsid="$(rex_window_session "$1")" || die "close-workspace: no such Rex window: $1"
-          rex window close -s "$wsid" "$1" >/dev/null
-        else
-          rex kill "$1" >/dev/null
-        fi ;;
+        # Rex: only task tabs are closed, never whole sessions.
+        [[ "$1" == window:* ]] || die "close-workspace: Rex sessions are never closed; pass a tab (window:… id): $1"
+        wsid="$(rex_window_session "$1")" || die "close-workspace: no such Rex window: $1"
+        rex window close -s "$wsid" "$1" >/dev/null ;;
     esac ;;
 
   ""|-h|--help) sed -n '2,61p' "$0" ;;
