@@ -36,11 +36,13 @@
 #                                               # (exit 1: no such tab; 2: can't tell)
 #   agent-mux.sh close-workspace WORKSPACE      # close a herdr workspace, or a Rex tab
 #                                               # (window:… id; Rex sessions are never closed)
-#   agent-mux.sh register-session SESSION WORKTREE --window W [--unused PID] | register-session W --closing |
+#   agent-mux.sh register-session SESSION WORKTREE --window W [--unused PID] |
+#                register-session W (--closing | --removed) |
 #                session-record (W | --worktree WT) | unregister-session W
 #                                               # Rex only: task tab -> worktree+branch records
 #                                               # (registering drops records of finished
-#                                               # closes: closing + worktree and tab gone)
+#                                               # closes on this server: marked removed,
+#                                               # worktree and tab gone)
 #
 # WORKSPACE for panes may be a Rex window id: only that tab's panes are listed.
 #
@@ -651,7 +653,7 @@ case "$sub" in
     fi
     win="$id"
     unused=""
-    if [[ "$sub" = register-session && "${2:-}" != --closing ]]; then
+    if [[ "$sub" = register-session && "${2:-}" != --closing && "${2:-}" != --removed ]]; then
       [[ "$id" == session:* ]] || die "register-session: SESSION must be a session id: $id"
       [[ "${3:-}" = --window && -n "${4:-}" ]] ||
         die "register-session: --window WINDOW required (Rex tasks are recorded by tab)"
@@ -679,12 +681,20 @@ case "$sub" in
     fi
     case "$sub" in
       register-session)
-        if [[ "${2:-}" = --closing ]]; then
-          # Marks a close in progress (worktree may be gone), see close-workspace.
+        if [[ "${2:-}" = --closing || "${2:-}" = --removed ]]; then
+          # --closing: a close is in progress (worktree may be gone), see close-workspace.
+          # --removed: that close's `git worktree remove` succeeded (positive evidence
+          # for pruning; a missing path alone could be an unmounted volume).
+          mark="${2#--}"
           rec="$(jq -c --arg w "$win" 'select(.window_id == $w)' "$reg" 2>/dev/null)" ||
-            die "no record to mark closing for $win"
-          [[ -n "$rec" ]] || die "no record to mark closing for $win"
-          new="$(jq -c '. + {closing: true}' <<<"$rec")"
+            die "no record to mark $mark for $win"
+          [[ -n "$rec" ]] || die "no record to mark $mark for $win"
+          if [[ "$mark" = removed ]]; then
+            [[ "$(jq -r '.closing // false' <<<"$rec")" = true ]] || die "$win isn't being closed"
+            new="$(jq -c '. + {removed: true}' <<<"$rec")"
+          else
+            new="$(jq -c '. + {closing: true}' <<<"$rec")"
+          fi
         else
           wt="$(cd "${2:?register-session: WORKTREE required}" && pwd -P)" || die "no such worktree: $2"
           branch="$(git -C "$wt" symbolic-ref --short -q HEAD)" || die "worktree has no branch: $wt"
@@ -706,14 +716,18 @@ case "$sub" in
             [[ "$users" = "[]" ]] ||
               die "$wt is in use by: $(jq -r 'map("\(.pid) \(.command)") | join(", ")' <<<"$users"); not recorded"
           fi
-          # Drop records of finished closes: marked closing, worktree removed, tab gone.
-          # Closing its own tab ends close-workspace before it can drop the record. Only
-          # all three together count; a tab that can't be listed is kept. (A tab moved
-          # during the scan could look gone; two scans make that unlikely, and the cost
-          # is a manual tab close for a close that had already removed its worktree.)
+          # Drop records of finished closes. Closing its own tab ends close-workspace
+          # before it can drop the record. Required together: the record belongs to this
+          # Rex server (records are per machine, tabs per server; records without one are
+          # never pruned), close-workspace marked its worktree removed and the path is
+          # still absent, and two complete tab listings lack the tab (one that can't be
+          # listed is kept; a tab moved during both scans could still look gone, at the
+          # cost of a manual tab close for a close that had already removed its worktree).
+          here="$(rex whoami --json 2>/dev/null | jq -r '.endpoint // ""')" || here=""
           for f in "$reg_dir"/window_*.json; do
-            [[ -f "$f" && ! -L "$f" && "$f" != "$reg" ]] || continue
-            [[ "$(jq -r '.closing // false' "$f" 2>/dev/null)" = true ]] || continue
+            [[ -n "$here" && -f "$f" && ! -L "$f" && "$f" != "$reg" ]] || continue
+            [[ "$(jq -r '.endpoint // ""' "$f" 2>/dev/null)" = "$here" ]] || continue
+            [[ "$(jq -r '(.closing // false) and (.removed // false)' "$f" 2>/dev/null)" = true ]] || continue
             fw="$(jq -r '.worktree // ""' "$f")"
             [[ -n "$fw" && ! -e "$fw" ]] || continue
             ow="$(jq -r '.window_id // ""' "$f")"
@@ -739,8 +753,10 @@ case "$sub" in
               die "$wt is being closed (tab $ow); finish that close-workspace first"
             replaced+=("$f")
           done
-          new="$(jq -nc --arg s "$id" --arg win "$win" --arg w "$wt" --arg b "$branch" \
-                 '{session_id:$s, window_id:$win, worktree:$w, branch:$b, created_at:(now | todate)}')"
+          endpoint="$(rex whoami --json 2>/dev/null | jq -r '.endpoint // ""')" || endpoint=""
+          new="$(jq -nc --arg s "$id" --arg win "$win" --arg w "$wt" --arg b "$branch" --arg e "$endpoint" \
+                 '{session_id:$s, window_id:$win, worktree:$w, branch:$b, created_at:(now | todate)}
+                  + (if $e == "" then {} else {endpoint:$e} end)')"
         fi
         # Publish the new record before dropping the one it replaces, so a failure
         # never leaves the worktree unrecorded.
@@ -780,6 +796,6 @@ case "$sub" in
         rex window close -s "$wsid" "$1" >/dev/null ;;
     esac ;;
 
-  ""|-h|--help) sed -n '2,63p' "$0" ;;
+  ""|-h|--help) sed -n '2,65p' "$0" ;;
   *) die "unknown command: $sub" ;;
 esac

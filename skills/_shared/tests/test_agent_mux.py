@@ -52,6 +52,16 @@ if name == 'rex':
     elif args[:1] == ['ls']:
         if os.environ.get('REX_LS_FAIL'):
             sys.exit(1)
+        # REX_WINDOWS_SEQ: a file with a JSON list of REX_WINDOWS maps; each listing
+        # (one `rex ls`, then `window ls` per session) uses the next, the last repeats.
+        seq_file = os.environ.get('REX_WINDOWS_SEQ')
+        if seq_file:
+            seq = json.loads(Path(seq_file).read_text())
+            Path(seq_file + '.cur').write_text(json.dumps(seq[0]))
+            if len(seq) > 1:
+                Path(seq_file).write_text(json.dumps(seq[1:]))
+            print(json.dumps({'sessions': [{'session_id': x} for x in seq[0]]}))
+            sys.exit(0)
         print(json.dumps({'sessions': [{'session_id': x}
                                        for x in os.environ.get('REX_SESSIONS', '').split(',') if x]}))
     elif args[:2] == ['block', 'ls']:
@@ -81,7 +91,9 @@ if name == 'rex':
     elif args[:2] == ['window', 'ls']:
         # REX_WINDOWS: {"session:x": ["window:a", ...]}; a missing session fails.
         session = argv[argv.index('-s') + 1]
-        wins = json.loads(os.environ.get('REX_WINDOWS', '{}'))
+        seq_file = os.environ.get('REX_WINDOWS_SEQ')
+        wins = json.loads(Path(seq_file + '.cur').read_text() if seq_file
+                          else os.environ.get('REX_WINDOWS', '{}'))
         if session not in wins:
             sys.exit(1)
         print(json.dumps({'windows': [{'window_id': w} for w in wins[session]]}))
@@ -704,39 +716,75 @@ class AgentMuxTests(unittest.TestCase):
         self.assertEqual(self.mux("retire-tab", "window:w1").returncode, 0)
         self.assertIn(["rex", "window", "close", "-s", "session:shared", "window:w1"], self.calls())
 
+    def finished_close(self, win, wt, *, removed=True, endpoint=None):
+        """A record as a self-closing close-workspace leaves it (worktree removed)."""
+        env = {"REX_ENDPOINT": endpoint} if endpoint else {}
+        r = self.mux("register-session", "session:s1", str(wt), "--window", win, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.mux("register-session", win, "--closing")
+        if removed:
+            self.assertEqual(self.mux("register-session", win, "--removed").returncode, 0)
+        subprocess.run(["rm", "-rf", str(wt)], check=True)
+
     def test_rex_registering_drops_only_finished_closes(self):
         # A close of its own tab ends close-workspace before it can drop the record;
         # registration removes such leftovers, and nothing else.
         self.env["XDG_STATE_HOME"] = str(self.root / "state")
         folder = self.root / "state/ai-kit/rex-sessions"
-        cases = {  # window: (closing, worktree exists, tab listed)
-            "window:done": (True, False, False),      # finished: dropped
-            "window:tabopen": (True, False, True),    # tab still open: kept
-            "window:wtleft": (True, True, False),     # worktree still there: kept
-            "window:live": (False, False, False),     # not closing: kept
-        }
-        listed = [w for w, (_, _, tab) in cases.items() if tab] + ["window:new", "window:x"]
-        self.env.update(REX_SESSIONS="session:s1", REX_WINDOWS=json.dumps({"session:s1": listed}))
-        for i, (win, (closing, wt_exists, _)) in enumerate(cases.items()):
-            wt = self.git_worktree(f"w{i}", f"me/b{i}")
-            self.mux("register-session", "session:s1", str(wt), "--window", win)
-            if closing:
-                self.mux("register-session", win, "--closing")
-            if not wt_exists:
-                subprocess.run(["rm", "-rf", str(wt)], check=True)
+        # Every tab listed while seeding, so nothing is eligible yet.
+        tabs = ["window:done", "window:closingonly", "window:tabopen", "window:wtleft",
+                "window:live", "window:other", "window:legacy", "window:new"]
+        self.env.update(REX_SESSIONS="session:s1", REX_WINDOWS=json.dumps({"session:s1": tabs}))
+        self.finished_close("window:done", self.git_worktree("a", "me/a"))
+        self.finished_close("window:closingonly", self.git_worktree("b", "me/b"), removed=False)
+        self.finished_close("window:tabopen", self.git_worktree("c", "me/c"))
+        wtleft = self.git_worktree("d", "me/d")
+        self.mux("register-session", "session:s1", str(wtleft), "--window", "window:wtleft")
+        self.mux("register-session", "window:wtleft", "--closing")
+        self.mux("register-session", "window:wtleft", "--removed")  # path still there
+        self.mux("register-session", "session:s1", str(self.git_worktree("e", "me/e")),
+                 "--window", "window:live")
+        # Another Rex server's record: its tab isn't on this server's listing at all.
+        self.finished_close("window:other", self.git_worktree("f", "me/f"),
+                            endpoint="unix:///tmp/other.sock")
+        # A record from before endpoints were stored.
+        self.finished_close("window:legacy", self.git_worktree("g", "me/g"))
+        legacy = folder / "window_legacy.json"
+        legacy.write_text(json.dumps({k: v for k, v in json.loads(legacy.read_text()).items()
+                                      if k != "endpoint"}))
+        self.assertEqual(len(list(folder.glob("window_*.json"))), 7)
+        # Now only tabopen (and the new tab) are listed.
+        self.env["REX_WINDOWS"] = json.dumps({"session:s1": ["window:tabopen", "window:new"]})
         r = self.mux("register-session", "session:s1", str(self.git_worktree("new", "me/new")),
                      "--window", "window:new")
         self.assertEqual(r.returncode, 0, r.stderr)
-        left = sorted(f.name for f in folder.glob("window_*.json"))
-        self.assertEqual(left, ["window_live.json", "window_new.json",
-                                "window_tabopen.json", "window_wtleft.json"])
-        # Tabs that can't be listed are kept too.
-        self.env["REX_WINDOWS"] = json.dumps({"session:s1": [w for w in listed if w != "window:new"]})
-        self.mux("register-session", "window:new", "--closing")
-        subprocess.run(["rm", "-rf", str(self.root / "new")], check=True)
-        self.env["REX_SESSIONS"] = "session:s1,session:unlistable"
-        self.mux("register-session", "session:s1", str(self.git_worktree("x", "me/x")), "--window", "window:x")
-        self.assertTrue((folder / "window_new.json").exists())
+        self.assertEqual(sorted(f.stem for f in folder.glob("window_*.json")),
+                         ["window_closingonly", "window_legacy", "window_live", "window_new",
+                          "window_other", "window_tabopen", "window_wtleft"])
+
+    def test_rex_pruning_needs_two_scans_without_the_tab(self):
+        # C2: absent on the first scan but back (or unlistable) on the second: keep.
+        self.env["XDG_STATE_HOME"] = str(self.root / "state")
+        folder = self.root / "state/ai-kit/rex-sessions"
+        seq = self.root / "windows-seq.json"
+        self.env["REX_WINDOWS_SEQ"] = str(seq)
+        seq.write_text(json.dumps([{"session:s1": ["window:done"]}]))
+        self.finished_close("window:done", self.git_worktree("a", "me/a"))
+        for second in ({"session:s1": ["window:done"]},            # back on the 2nd scan
+                       {"session:s1": [], "session:gone": None}):  # 2nd scan incomplete
+            with self.subTest(second=second):
+                seq.write_text(json.dumps([{"session:s1": []}, second, {"session:s1": []}]))
+                r = self.mux("register-session", "session:s1", str(self.git_worktree()),
+                             "--window", "window:x")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue((folder / "window_done.json").exists())
+                self.mux("unregister-session", "window:x")
+                subprocess.run(["rm", "-rf", str(self.root / "wt")], check=True)
+        # Absent on both: dropped.
+        seq.write_text(json.dumps([{"session:s1": []}]))
+        r = self.mux("register-session", "session:s1", str(self.git_worktree()), "--window", "window:x")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((folder / "window_done.json").exists())
 
     def test_rex_failed_record_write_keeps_the_old_binding(self):
         # C2: stage and publish the new record before dropping the old one.

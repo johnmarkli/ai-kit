@@ -647,6 +647,7 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.assertIn("re-run to finish", r.stderr)
         self.assertFalse(self.wt.exists())
         self.assertTrue(json.loads(self.record.read_text())["closing"])
+        self.assertTrue(json.loads(self.record.read_text())["removed"])
         # Re-run: checks panes again, closes the tab, drops the record.
         self.cfg["rex_kill_fails"] = False
         self.log.unlink()
@@ -692,8 +693,10 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(out["status"], "closing")
         # Closing our own tab ends this process, so the record (marked closing) is
-        # still there; the window id is never reused.
-        self.assertTrue(json.loads(self.record.read_text())["closing"])
+        # still there, with positive evidence that the worktree was removed (H1), so a
+        # later registration can prune it.
+        rec = json.loads(self.record.read_text())
+        self.assertTrue(rec["closing"] and rec["removed"])
         self.assertEqual(self.rex_calls()[-1],
                          ["rex", "window", "close", "-s", "session:s9", "window:t1"])
 
