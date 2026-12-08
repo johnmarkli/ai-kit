@@ -353,6 +353,9 @@ if [ "$EXECUTE" = 0 ]; then report ready; exit 0; fi
 [ "$BACKEND" != rex ] || bash "$MUX" register-session "$WS" --closing
 cd "$REPO_ROOT"
 git -C "$REPO_ROOT" worktree remove "$WT"
+# Rex: record that the removal happened, so a leftover record can be pruned later.
+[ "$BACKEND" != rex ] || bash "$MUX" register-session "$WS" --removed ||
+  echo "close-workspace: couldn't mark $WS's worktree removed (record kept)" >&2
 if [ "$DELETE_BRANCH" = 1 ]; then
   if ! wl="$(git -C "$REPO_ROOT" worktree list --porcelain)"; then
     NOTES+=("kept branch $BRANCH: couldn't list worktrees")
