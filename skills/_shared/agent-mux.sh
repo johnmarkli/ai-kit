@@ -536,6 +536,10 @@ case "$sub" in
     # --self PID skips PID's ancestors (the calling agent); --tree PID skips PID and
     # everything under it (the caller's own commands, a pane being closed).
     wt="$(cd "${1:?worktree-users: WORKTREE required}" && pwd -P)" || die "no such worktree: $1"
+    # lsof escapes backslashes and unprintable bytes in paths (a\\b, \xNN); rather than
+    # decode that, refuse such paths: "can't tell" must never read as "unused".
+    [[ "$wt" != *\\* && "$wt" != *[^[:print:]]* ]] ||
+      die "worktree-users: can't reliably match a path with backslashes or control characters: $wt"
     shift; selfs=() trees=()
     while [[ $# -gt 0 ]]; do
       case "$1" in

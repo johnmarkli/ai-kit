@@ -677,13 +677,14 @@ class AgentMuxTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("looks incomplete", r.stderr)
 
-    def test_worktree_users_matches_paths_with_backslashes(self):
-        # C11: the path reaches awk as data, not as an escape-expanded -v string.
+    def test_worktree_users_refuses_paths_it_cant_match(self):
+        # C11: real lsof escapes a backslash in a path as two, so such a path could
+        # never match: fail closed instead of reporting it unused.
         wt = self.root / "work\\tree"
         wt.mkdir()
-        procs = [[1, 0, "launchd", "/"], [5, 1, "sleep", os.path.realpath(wt)]]
-        r = self.mux("worktree-users", str(wt), env={"PROCS": json.dumps(procs)})
-        self.assertEqual([u["pid"] for u in json.loads(r.stdout)], [5], r.stderr)
+        r = self.mux("worktree-users", str(wt))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("can't reliably match", r.stderr)
 
     def test_rex_retire_tab_closes_only_an_idle_tab_not_being_closed(self):
         # C7: checked and closed under the records lock close-workspace uses.
