@@ -36,7 +36,7 @@
 #                                               # (exit 1: no such tab; 2: can't tell)
 #   agent-mux.sh close-workspace WORKSPACE      # close a herdr workspace, or a Rex tab
 #                                               # (window:… id; Rex sessions are never closed)
-#   agent-mux.sh register-session SESSION WORKTREE --window W | register-session W --closing |
+#   agent-mux.sh register-session SESSION WORKTREE --window W [--unused PID] | register-session W --closing |
 #                session-record (W | --worktree WT) | unregister-session W
 #                                               # Rex only: task tab -> worktree+branch records
 #
@@ -100,6 +100,7 @@ rex_launch_gated() {
   local gate="$1"; shift
   REX_LAUNCH=(--interactive -- bash -c '
 g=$1; shift; go=
+echo $$ > "$g/pid"
 for _ in $(seq 1 300); do
   if [ -e "$g/ok" ]; then go=1; break; fi
   [ -e "$g/no" ] && break
@@ -241,10 +242,12 @@ proc_table() {
     done
   else
     command -v lsof >/dev/null || return 1
-    { lsof -a -d cwd -FpRcn 2>/dev/null || true; } | awk '
+    local out
+    out="$(lsof -a -d cwd -FpRcn 2>/dev/null)" || return 1
+    awk '
       /^p/ { if (pid != "") print pid "\t" ppid "\t" cmd "\t" cwd; pid = substr($0, 2); ppid = cmd = cwd = "" }
       /^R/ { ppid = substr($0, 2) } /^c/ { cmd = substr($0, 2) } /^n/ { cwd = substr($0, 2) }
-      END { if (pid != "") print pid "\t" ppid "\t" cmd "\t" cwd }'
+      END { if (pid != "") print pid "\t" ppid "\t" cmd "\t" cwd }' <<<"$out"
   fi
 }
 
@@ -394,8 +397,13 @@ case "$sub" in
     fi
     recorded=false
     if [[ -n "$wt" ]]; then
-      # Claim the worktree for this tab, then let its command start (see rex_launch_gated).
-      if bash "$0" register-session "$sid" "$wt" --window "$win"; then
+      # The tab's wrapper reports its pid: everything under it is this tab's own.
+      for _ in $(seq 1 100); do [[ -s "$gate/pid" ]] && break; sleep 0.1; done
+      tab_pid="$(cat "$gate/pid" 2>/dev/null || true)"
+      [[ "$tab_pid" =~ ^[0-9]+$ ]] || { touch "$gate/no"; die "$sub: tab $win didn't start its launcher; its agent was not started"; }
+      # Claim the worktree for this tab, under the records lock, only if nothing else
+      # works in it (e.g. a competing launch's tab); then let its command start.
+      if bash "$0" register-session "$sid" "$wt" --window "$win" --unused "$tab_pid"; then
         recorded=true; touch "$gate/ok"
       else
         touch "$gate/no"
@@ -537,9 +545,14 @@ case "$sub" in
       esac
     done
     table="$(proc_table)" || die "worktree-users: can't list processes (needs /proc or lsof)"
-    awk -F'\t' -v wt="$wt" -v selfs="${selfs[*]-}" -v trees="${trees[*]-}" '
+    # A listing that misses this very process can't be trusted to show the others.
+    awk -F'\t' -v me="$$" '$1 == me { found = 1 } END { exit !found }' <<<"$table" ||
+      die "worktree-users: the process list looks incomplete (this process is missing from it)"
+    # Paths go in via ENVIRON: awk -v would expand backslash escapes in them.
+    WT="$wt" awk -F'\t' -v selfs="${selfs[*]-}" -v trees="${trees[*]-}" '
       { parent[$1] = $2; cmd[$1] = $3; cwd[$1] = $4; order[n++] = $1 }
       END {
+        wt = ENVIRON["WT"]
         split(selfs, a, " "); for (i in a) for (p = parent[a[i]]; p != "" && p != 0 && !(p in skip); p = parent[p]) skip[p] = 1
         split(trees, t, " "); for (i in t) root[t[i]] = 1
         for (i = 0; i < n; i++) {
@@ -631,11 +644,16 @@ case "$sub" in
       die "no recorded tab for $wt"
     fi
     win="$id"
+    unused=""
     if [[ "$sub" = register-session && "${2:-}" != --closing ]]; then
       [[ "$id" == session:* ]] || die "register-session: SESSION must be a session id: $id"
       [[ "${3:-}" = --window && -n "${4:-}" ]] ||
         die "register-session: --window WINDOW required (Rex tasks are recorded by tab)"
       win="$4"
+      if [[ "${5:-}" = --unused ]]; then
+        unused="${6:?register-session: --unused needs the new tab pid}"
+        [[ "$unused" =~ ^[0-9]+$ ]] || die "register-session: not a pid: $unused"
+      fi
     fi
     [[ "$win" == window:* ]] ||
       die "$sub: Rex tasks are recorded by tab (window:… id), not by session: $win"
@@ -671,6 +689,16 @@ case "$sub" in
             [[ "$old_branch" = "$branch" ]] ||
               die "$win is already recorded for branch $old_branch, not $branch"
             exit 0   # same binding: keep the record as is (including a closing mark)
+          fi
+          # --unused (task launches): claim the worktree only if nothing but the new tab
+          # (process tree under PID) and its launchers works in it. Checked under the
+          # lock, so two competing launches can't both pass: the first one's tab is
+          # already in the worktree when the second checks.
+          if [[ -n "$unused" ]]; then
+            users="$(bash "$0" worktree-users "$wt" --self $$ --tree $$ --tree "$unused")" ||
+              die "can't check what's working in $wt; nothing recorded"
+            [[ "$users" = "[]" ]] ||
+              die "$wt is in use by: $(jq -r 'map("\(.pid) \(.command)") | join(", ")' <<<"$users"); not recorded"
           fi
           # One tab per worktree: a relaunch moves the record to its new tab. Records only
           # say which tab to close; whether the worktree is still in use is checked from

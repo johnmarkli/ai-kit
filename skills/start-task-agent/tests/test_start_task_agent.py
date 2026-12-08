@@ -20,6 +20,9 @@ if not os.environ.get("REX_OK"):
 wins = json.loads(os.environ.get("REX_WINDOWS", "{}"))
 if a[:1] == ["new"] or a[:2] == ["window", "new"]:
     if os.environ.get("REX_LAUNCH_FAIL"): sys.exit(1)
+    # A gated task launch: the tab's wrapper reports its pid into the gate dir.
+    if "agent-mux" in a and os.path.isdir(a[a.index("agent-mux") + 1]):
+        open(os.path.join(a[a.index("agent-mux") + 1], "pid"), "w").write("999999")
     if a[:1] == ["new"]:
         print(json.dumps({"session_id": "session:t1",
                           "initial_windows": [{"window_id": "window:n1", "block_ids": ["block:t1"]}]}))
@@ -59,6 +62,13 @@ elif a[:2] == ["block", "inspect"]:
 # rex has closed a tab (the old agent went with it).
 FAKE_LSOF = r"""#!/usr/bin/env python3
 import json, os
+import os as _os, subprocess as _sp
+# The caller's ancestors (cwd /): a real listing always includes its own process.
+_pid = _os.getppid()
+while _pid > 1:
+    print(f"p{_pid}\nR0\ncancestor\nfcwd\nn/")
+    _out = _sp.run(["ps", "-o", "ppid=", "-p", str(_pid)], capture_output=True, text=True).stdout.strip()
+    _pid = int(_out) if _out else 0
 if not os.path.exists(os.environ["REX_LOG"] + ".closed"):
     for pid, ppid, cmd, cwd in json.loads(os.environ.get("PROCS", "[]")):
         print(f"p{pid}\nR{ppid}\nc{cmd}\nfcwd\nn{cwd}")

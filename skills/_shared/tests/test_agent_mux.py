@@ -61,7 +61,13 @@ if name == 'rex':
             {'block_id': 'block:b2', 'label': '', 'creator_name': 'com.superlogical.terminal'}]}))
     elif args[0] == 'split':
         print(json.dumps({'block_ids': ['block:new', 'block:self']}))
-    elif args[0] == 'new':
+    elif args[0] == 'new' or args[:2] == ['window', 'new']:
+        # A gated task launch: the tab's wrapper reports its pid into the gate dir.
+        if 'agent-mux' in argv:
+            _g = argv[argv.index('agent-mux') + 1]
+            if os.path.isdir(_g):
+                open(os.path.join(_g, 'pid'), 'w').write(os.environ.get('FAKE_TAB_PID', '999999'))
+    if args[0] == 'new':
         print(json.dumps({'session_id': 'session:s1',
                           'initial_windows': [{'window_id': 'window:n1', 'block_ids': ['block:b1']}]}))
     elif args[:2] == ['session', 'inspect']:
@@ -88,7 +94,17 @@ elif name == 'herdr':
 
 # lsof -FpRcn for PROCS ([[pid, ppid, command, cwd], ...] as JSON in env).
 FAKE_LSOF = r"""#!/usr/bin/env python3
-import json, os
+import json, os, sys
+if os.environ.get("LSOF_FAIL"):
+    sys.exit(2)
+if not os.environ.get("LSOF_NO_SELF"):
+    import os as _os, subprocess as _sp
+    # The caller's ancestors (cwd /): a real listing always includes its own process.
+    _pid = _os.getppid()
+    while _pid > 1:
+        print(f"p{_pid}\nR0\ncancestor\nfcwd\nn/")
+        _out = _sp.run(["ps", "-o", "ppid=", "-p", str(_pid)], capture_output=True, text=True).stdout.strip()
+        _pid = int(_out) if _out else 0
 for pid, ppid, cmd, cwd in json.loads(os.environ.get("PROCS", "[]")):
     print(f"p{pid}\nR{ppid}\nc{cmd}\nfcwd\nn{cwd}")
 """
@@ -628,6 +644,46 @@ class AgentMuxTests(unittest.TestCase):
         # --tree skips a pane's whole process tree; --self skips the caller's ancestors.
         self.assertEqual(users("--tree", "10"), [21, 22, 30])
         self.assertEqual(users("--tree", "10", "--self", "22", "--tree", "22"), [30])
+
+    def test_rex_competing_launches_cant_both_start(self):
+        # C9: the claim checks the worktree under the records lock; the first launch's
+        # tab (pid 111) is already working in it when the second (pid 222) checks.
+        self.env["XDG_STATE_HOME"] = str(self.root / "state")
+        wt, marker = self.git_worktree(), self.root / "second-ran"
+        self.env["PROCS"] = json.dumps([[1, 0, "launchd", "/"], [111, 1, "bash", os.path.realpath(wt)]])
+        r = self.mux("new-tab", "--session", "x", "--label", "L", "--worktree", str(wt),
+                     "--", "touch", str(marker), env={"FAKE_TAB_PID": "222"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("in use by: 111 bash", r.stderr)
+        self.assertIn("agent was not started", r.stderr)
+        new = [c for c in self.calls() if c[:3] == ["rex", "window", "new"]][-1]
+        run = subprocess.run(new[new.index("--") + 1:], env={**self.env, "SHELL": "/usr/bin/true"},
+                             capture_output=True, text=True)
+        self.assertFalse(marker.exists())
+        # The tab's own processes (under its pid) don't count against it.
+        self.env["PROCS"] = json.dumps([[1, 0, "launchd", "/"], [222, 1, "bash", os.path.realpath(wt)],
+                                        [223, 222, "pi", os.path.realpath(wt)]])
+        r = self.mux("new-tab", "--session", "x", "--label", "L", "--worktree", str(wt),
+                     "--", "true", env={"FAKE_TAB_PID": "222"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_worktree_users_fails_closed_on_a_bad_listing(self):
+        # C10: an error or an incomplete list must not read as "nobody's there".
+        wt = self.git_worktree()
+        r = self.mux("worktree-users", str(wt), env={"LSOF_FAIL": "1"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("can't list processes", r.stderr)
+        r = self.mux("worktree-users", str(wt), env={"LSOF_NO_SELF": "1"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("looks incomplete", r.stderr)
+
+    def test_worktree_users_matches_paths_with_backslashes(self):
+        # C11: the path reaches awk as data, not as an escape-expanded -v string.
+        wt = self.root / "work\\tree"
+        wt.mkdir()
+        procs = [[1, 0, "launchd", "/"], [5, 1, "sleep", os.path.realpath(wt)]]
+        r = self.mux("worktree-users", str(wt), env={"PROCS": json.dumps(procs)})
+        self.assertEqual([u["pid"] for u in json.loads(r.stdout)], [5], r.stderr)
 
     def test_rex_retire_tab_closes_only_an_idle_tab_not_being_closed(self):
         # C7: checked and closed under the records lock close-workspace uses.

@@ -10,6 +10,16 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/close-workspace.sh"
 
+# Fake lsof preamble: list the caller's ancestors, as a real listing would.
+ANCESTORS = r"""import os as _os, subprocess as _sp
+# The caller's ancestors (cwd /): a real listing always includes its own process.
+_pid = _os.getppid()
+while _pid > 1:
+    print(f"p{_pid}\nR0\ncancestor\nfcwd\nn/")
+    _out = _sp.run(["ps", "-o", "ppid=", "-p", str(_pid)], capture_output=True, text=True).stdout.strip()
+    _pid = int(_out) if _out else 0
+"""
+
 FAKE = """#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -450,7 +460,7 @@ class CloseWorkspaceTests(unittest.TestCase):
     def fake_lsof(self, procs):
         # The OS view of who's working where: [[pid, ppid, command, cwd], ...].
         lsof = self.bin / "lsof"
-        lsof.write_text("#!/usr/bin/env python3\n"
+        lsof.write_text("#!/usr/bin/env python3\n" + ANCESTORS +
                         f"for pid, ppid, cmd, cwd in {procs!r}:\n"
                         "    print(f'p{pid}\\nR{ppid}\\nc{cmd}\\nfcwd\\nn{cwd}')\n")
         lsof.chmod(0o755)
@@ -477,6 +487,17 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.fake_lsof([[1, 0, "launchd", "/"], [100, 1, "login", "/"], [101, 100, "pi", wt]])
         r, out = self.run_rex("--execute")
         self.assertEqual((r.returncode, out["status"]), (0, "closed"), r.stderr)
+
+    def test_rex_unreadable_process_list_blocks(self):
+        # C10: no trustworthy process list means "can't tell", never "unused".
+        self.use_rex()
+        lsof = self.bin / "lsof"
+        lsof.write_text("#!/bin/sh\nexit 2\n")
+        lsof.chmod(0o755)
+        r, out = self.run_rex("--execute")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("couldn't check which processes are working", " ".join(out["blockers"]))
+        self.assert_rex_untouched()
 
     def test_rex_pane_whose_processes_cant_be_read_blocks(self):
         # No process tree for a tab pane: its shell in the worktree isn't excused.
