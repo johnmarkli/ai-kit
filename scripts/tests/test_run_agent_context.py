@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 EXTENSION = ROOT / "extensions/pi/run-agent-context.ts"
 NODE = shutil.which("node")
 ID = "0123456789abcdef"
+OTHER = "fedcba9876543210"
 
 HARNESS = r"""
 const [extension, sessions] = [process.argv[2], JSON.parse(process.argv[3])];
@@ -55,15 +56,17 @@ class RunAgentContextTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix="run-agent-context-tests-")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.state = self.root / "state"
-        self.cache = self.state / "run-agent"
+        self.home = self.root / "home"
+        self.cache = self.home / ".local/state/run-agent"
         self.cache.mkdir(parents=True)
         (self.cache / f"context-{ID}.md").write_text("PROFILE")
+        (self.cache / f"context-{OTHER}.md").write_text("OTHER")
         self.harness = self.root / "harness.mjs"
         self.harness.write_text(HARNESS)
 
     def run_pi(self, sessions, launched=None):
-        env = dict(os.environ, XDG_STATE_HOME=str(self.state))
+        # The state directory ignores XDG_STATE_HOME, which a restarted terminal may lack.
+        env = dict(os.environ, HOME=str(self.home), XDG_STATE_HOME=str(self.root / "elsewhere"))
         env.pop("RUN_AGENT_CONTEXT_ID", None)
         if launched:
             env["RUN_AGENT_CONTEXT_ID"] = launched
@@ -93,6 +96,20 @@ class RunAgentContextTests(unittest.TestCase):
         self.assertEqual(new["section"], "PROFILE")
         self.assertEqual(new["appended"], [{"type": "run-agent-context", "data": {"id": ID}}])
 
+    def test_resume_into_another_session_keeps_its_own_profile(self):
+        # /resume from a session with one profile into a session with another.
+        first, second = self.run_pi([[entry({"id": ID})], [entry({"id": OTHER})]])
+        self.assertEqual(first["section"], "PROFILE")
+        self.assertEqual(second["section"], "OTHER")
+        self.assertEqual(second["appended"], [])  # its record is left as it was
+
+    def test_launch_into_an_existing_session_records_the_launched_profile(self):
+        # run-agent --profile X -- "" -- --session <id> of a session recorded with Y.
+        launch, new = self.run_pi([[entry({"id": OTHER})], [entry({"id": OTHER})]], launched=ID)
+        self.assertEqual(launch["section"], "PROFILE")
+        self.assertEqual(launch["appended"], [{"type": "run-agent-context", "data": {"id": ID}}])
+        self.assertEqual(new["section"], "OTHER")  # the launch only applies to its own session
+
     def test_older_path_record_in_the_state_dir_is_accepted(self):
         [run] = self.run_pi([[entry({"file": str(self.cache / f"context-{ID}.md")})]])
         self.assertEqual(run["section"], "PROFILE")
@@ -100,7 +117,7 @@ class RunAgentContextTests(unittest.TestCase):
     def test_records_naming_other_files_are_never_read(self):
         outside = self.root / "outside.txt"
         outside.write_text("SECRET")
-        link_id = "fedcba9876543210"
+        link_id = "1111111111111111"
         (self.cache / f"context-{link_id}.md").symlink_to(outside)
         for data in ({"file": str(outside)}, {"id": "../../outside"}, {"id": link_id},
                      {"file": str(self.cache / "context-x.md")}):

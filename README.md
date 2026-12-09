@@ -66,6 +66,7 @@ Options:
 ./scripts/install.sh --name foo       # custom command name
 ./scripts/install.sh --bin-dir DIR    # custom user-writable install dir
 ./scripts/install.sh --uninstall      # remove the installed command
+./scripts/install.sh --uninstall-pi-extension  # remove the pi extension link (shared by all aliases)
 ```
 
 The installer warns if the target dir is not on your `PATH`. The script resolves

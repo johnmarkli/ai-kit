@@ -8,11 +8,13 @@ set -euo pipefail
 #   ./scripts/install.sh                 # install as ~/.local/bin/run-agent
 #   ./scripts/install.sh --name foo      # install under a custom command name
 #   ./scripts/install.sh --bin-dir DIR   # install into a custom (user-writable) dir
-#   ./scripts/install.sh --uninstall     # remove the installed symlink
+#   ./scripts/install.sh --uninstall     # remove the installed symlink (not the pi extension)
+#   ./scripts/install.sh --uninstall-pi-extension  # remove the pi extension link, if it's this checkout's
 
 CMD_NAME="run-agent"
 BIN_DIR="${HOME}/.local/bin"
 UNINSTALL="false"
+UNINSTALL_PI_EXT="false"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -24,6 +26,8 @@ while [[ $# -gt 0 ]]; do
       BIN_DIR="$2"; shift 2 ;;
     --uninstall)
       UNINSTALL="true"; shift ;;
+    --uninstall-pi-extension)
+      UNINSTALL_PI_EXT="true"; shift ;;
     -h|--help)
       grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *)
@@ -42,19 +46,26 @@ if [[ ! -f "$TARGET" ]]; then
   exit 1
 fi
 
+# The extension link is shared by every alias and checkout, so only an explicit
+# request removes it, and only if it's this checkout's.
+if [[ "$UNINSTALL_PI_EXT" == "true" ]]; then
+  if [[ -L "$PI_EXT_LINK" && "$(readlink "$PI_EXT_LINK")" == "$PI_EXT_TARGET" ]]; then
+    rm -f "$PI_EXT_LINK"
+    echo "Removed: $PI_EXT_LINK"
+  elif [[ -e "$PI_EXT_LINK" || -L "$PI_EXT_LINK" ]]; then
+    echo "Left in place (not this checkout's): $PI_EXT_LINK"
+  else
+    echo "Nothing to remove at: $PI_EXT_LINK"
+  fi
+  [[ "$UNINSTALL" == "true" ]] || exit 0
+fi
+
 if [[ "$UNINSTALL" == "true" ]]; then
   if [[ -L "$LINK" || -e "$LINK" ]]; then
     rm -f "$LINK"
     echo "Removed: $LINK"
   else
     echo "Nothing to remove at: $LINK"
-  fi
-  # Shared by every alias and checkout: remove it only if it's this checkout's.
-  if [[ -L "$PI_EXT_LINK" && "$(readlink "$PI_EXT_LINK")" == "$PI_EXT_TARGET" ]]; then
-    rm -f "$PI_EXT_LINK"
-    echo "Removed: $PI_EXT_LINK"
-  elif [[ -e "$PI_EXT_LINK" || -L "$PI_EXT_LINK" ]]; then
-    echo "Left in place (not this checkout's): $PI_EXT_LINK"
   fi
   exit 0
 fi

@@ -393,7 +393,8 @@ case "$AGENT" in
       PI_CTX_ID="$(context_id "$CTX_FILE")" || echo "Note: no shasum or sha256sum; using --append-system-prompt." >&2
     fi
     if [[ -n "$PI_CTX_ID" ]]; then
-      PI_CTX_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/run-agent/context-$PI_CTX_ID.md"
+      # Fixed, not $XDG_STATE_HOME: the extension must find it after a restart.
+      PI_CTX_FILE="$HOME/.local/state/run-agent/context-$PI_CTX_ID.md"
       CMD=(env "RUN_AGENT_CONTEXT_ID=$PI_CTX_ID" pi)
     else
       CMD=(pi --append-system-prompt "$CTX_FILE")

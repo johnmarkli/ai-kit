@@ -4,8 +4,9 @@
  * See README.md, "What run-agent.sh does", for why it isn't passed as a flag.
  *
  * run-agent passes a context ID in RUN_AGENT_CONTEXT_ID; the text lives in
- * run-agent's state directory as context-<id>.md. Only the ID is recorded in the
- * session, so a session file can't point this extension at another file.
+ * ~/.local/state/run-agent/context-<id>.md. Only the ID is recorded in the session,
+ * so a session file can't point this extension at another file. The directory is
+ * fixed, not $XDG_STATE_HOME, so a restarted terminal finds it whatever its env.
  */
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -17,15 +18,17 @@ const ENTRY = "run-agent-context";
 const SECTION = "agent_context";
 const ID = /^[0-9a-f]{16}$/;
 
-const cacheDir = () =>
-	join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "run-agent");
+const cacheDir = () => join(homedir(), ".local", "state", "run-agent");
 
-// The context applies to the whole pi process, as --append-system-prompt did: it
-// stays across /new, /resume and forks. Kept on globalThis because pi loads
-// extensions again for each session in the same process.
-const state = globalThis as { __runAgentContextId?: string };
+// Which context each session gets: a run-agent launch's ID for the session it
+// starts; otherwise the session's own record; otherwise (/new, or a session
+// without one) the context this process last used. A session's record is only
+// written when it has none or a launch changed it, so /resume never rewrites
+// another session's profile. Kept on globalThis because pi loads extensions
+// again for each session in the same process.
+const state = globalThis as { __runAgentLaunchId?: string; __runAgentContextId?: string };
 const launched = process.env[ENV];
-if (launched && ID.test(launched)) state.__runAgentContextId = launched;
+if (launched && ID.test(launched)) state.__runAgentLaunchId = launched;
 // Keep it from leaking into programs pi starts, such as a nested pi.
 delete process.env[ENV];
 
@@ -67,7 +70,8 @@ export default function runAgentContext(pi: ExtensionAPI) {
 			}
 		}
 		if (rejected) ctx.ui?.notify?.("run-agent-context: ignored a session entry that isn't a run-agent context ID", "warning");
-		const id = state.__runAgentContextId ?? recorded;
+		const id = state.__runAgentLaunchId ?? recorded ?? state.__runAgentContextId;
+		state.__runAgentLaunchId = undefined;
 		if (!id) return;
 		state.__runAgentContextId = id;
 		if (readContext(id) === undefined) {
