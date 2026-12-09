@@ -26,21 +26,50 @@ class AgentArgvTests(unittest.TestCase):
         self.prompt = self.root / "prompt.md"
         self.prompt.write_text(f"Task: run {MARKER} and report.\n")
 
-    def dry_run_command(self, *args):
+    def dry_run_command(self, *args, env=None):
         r = subprocess.run(
             ["bash", str(RUN_AGENT), "--dry-run", *args],
-            text=True, capture_output=True, check=False,
+            text=True, capture_output=True, check=False, env=env,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         return next(
             line for line in r.stdout.splitlines() if line.startswith("[dry-run] command:")
         )
 
-    def test_pi_gets_context_by_path_not_contents(self):
-        command = self.dry_run_command("--agent", "pi", "--profile", "indigo", "--", "hi")
-        self.assertIn("--append-system-prompt /tmp/agent-context.", command)
+    def pi_command(self, with_extension, *agent_flags):
+        agent_dir = Path(tempfile.mkdtemp(dir=self.root))
+        (agent_dir / "extensions").mkdir()
+        if with_extension:
+            (agent_dir / "extensions/run-agent-context.ts").write_text("")
+        env = dict(os.environ, PI_CODING_AGENT_DIR=str(agent_dir))
+        args = ["--agent", "pi", "--profile", "indigo", "--", "hi"]
+        if agent_flags:
+            args += ["--", *agent_flags]
+        return self.dry_run_command(*args, env=env)
+
+    def assert_no_profile_text(self, command):
         self.assertNotIn("prefly", command)  # the indigo profile mentions prefly.sh
         self.assertNotIn("AGENTS Core", command)
+
+    def test_pi_with_extension_gets_context_id(self):
+        command = self.pi_command(True)
+        self.assertRegex(command, r"RUN_AGENT_CONTEXT_ID=[0-9a-f]{16} pi\b")
+        # pi repeats --append-system-prompt in its resume report, which Rex won't trust.
+        self.assertNotIn("--append-system-prompt", command)
+        self.assert_no_profile_text(command)
+
+    def test_pi_without_extension_gets_temp_file_by_path(self):
+        command = self.pi_command(False)
+        self.assertIn("--append-system-prompt /tmp/agent-context.", command)
+        self.assertNotIn("RUN_AGENT_CONTEXT_ID", command)
+        self.assert_no_profile_text(command)
+
+    def test_pi_falls_back_to_flag_when_extension_wont_load(self):
+        for flags in (["-ne"], ["--no-extensions"], ["--agent-dir", "/elsewhere"], ["--agent-dir=/elsewhere"]):
+            with self.subTest(flags=flags):
+                command = self.pi_command(True, *flags)
+                self.assertIn("--append-system-prompt /tmp/agent-context.", command)
+                self.assertNotIn("RUN_AGENT_CONTEXT_ID", command)
 
     def test_start_task_agent_passes_prompt_by_reference(self):
         repo = self.root / "repo"

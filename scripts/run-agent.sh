@@ -191,6 +191,31 @@ resolve_profile_files() {
   resolve_profile "$config_file" "$selected_profile"
 }
 
+# Whether pi will load the run-agent-context extension: it's installed, and the
+# agent flags neither turn extensions off nor point pi at another agent directory.
+pi_extension_usable() {
+  local ext="$PI_AGENT_DIR/extensions/run-agent-context.ts" arg
+  if [[ ! -e "$ext" ]]; then
+    echo "Note: $ext is missing (run scripts/install.sh); pi sessions won't resume with their context after a terminal restart." >&2
+    return 1
+  fi
+  for arg in "${AGENT_ARGS[@]+"${AGENT_ARGS[@]}"}"; do
+    case "$arg" in
+      -ne|--no-extensions|--agent-dir|--agent-dir=*) return 1 ;;
+    esac
+  done
+}
+
+# A 16-hex-digit ID for a context file's contents.
+context_id() {
+  local sum
+  if command -v shasum >/dev/null; then sum="$(shasum -a 256 "$1")"
+  elif command -v sha256sum >/dev/null; then sum="$(sha256sum "$1")"
+  else return 1
+  fi
+  echo "${sum:0:16}"
+}
+
 print_dry_run() {
   local agent_name="$1"
   local skills_link="$2"
@@ -359,10 +384,21 @@ case "$AGENT" in
 
     warn_skills_link "Pi" "$PI_SKILLS_LINK" "$ALL_SKILLS_DIR" "$PI_CREATE_HINT"
 
-    # Path, not contents: pi reads an existing path as a file, and the profile text
-    # stays out of argv where `pkill -f <word>` could match it. The file lives until
-    # this wrapper exits, which waits for pi.
-    CMD=(pi --append-system-prompt "$CTX_FILE")
+    # The context goes by reference, never contents, so the profile text stays out of
+    # argv where `pkill -f <word>` could match it. With the run-agent-context extension
+    # (see README), it's an ID in the environment, so a terminal can resume the session;
+    # otherwise it's the temp file via --append-system-prompt, which can't be resumed.
+    PI_CTX_ID=""
+    if pi_extension_usable; then
+      PI_CTX_ID="$(context_id "$CTX_FILE")" || echo "Note: no shasum or sha256sum; using --append-system-prompt." >&2
+    fi
+    if [[ -n "$PI_CTX_ID" ]]; then
+      # Fixed, not $XDG_STATE_HOME: the extension must find it after a restart.
+      PI_CTX_FILE="$HOME/.local/state/run-agent/context-$PI_CTX_ID.md"
+      CMD=(env "RUN_AGENT_CONTEXT_ID=$PI_CTX_ID" pi)
+    else
+      CMD=(pi --append-system-prompt "$CTX_FILE")
+    fi
     [[ ${#AGENT_ARGS[@]} -gt 0 ]] && CMD+=("${AGENT_ARGS[@]}")
     [[ -n "$PROMPT" ]] && CMD+=("$PROMPT")
 
@@ -376,6 +412,12 @@ case "$AGENT" in
     if [[ -z "$NO_UPDATE" ]]; then
       echo "Updating pi + extensions (skip with --no-update)..." >&2
       pi update --all >&2 || echo "Warning: pi update failed; launching anyway." >&2
+    fi
+
+    # Kept, private, and named by its contents (one file per distinct context).
+    if [[ -n "$PI_CTX_ID" && ! -f "$PI_CTX_FILE" ]]; then
+      (umask 077; mkdir -p "$(dirname "$PI_CTX_FILE")" &&
+        cp "$CTX_FILE" "$PI_CTX_FILE.$$" && mv "$PI_CTX_FILE.$$" "$PI_CTX_FILE")
     fi
 
     "${CMD[@]}"
