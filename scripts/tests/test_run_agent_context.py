@@ -1,7 +1,7 @@
 """The pi run-agent-context extension, driven through a fake pi API under Node.
 
-Each case runs one pi process: a list of session starts, each followed by one agent
-run. Synthetic context files only; no model calls.
+Each case runs one pi process: a list of session starts (pi's start reason and the
+session's entries), each followed by one agent run. Synthetic context files only; no model calls.
 """
 
 import json
@@ -22,10 +22,10 @@ HARNESS = r"""
 const [extension, sessions] = [process.argv[2], JSON.parse(process.argv[3])];
 const mod = await import(extension);
 const out = [];
-for (const branch of sessions) {
+for (const [reason, branch] of sessions) {
   const handlers = {}, appended = [], warnings = [];
   mod.default({ on: (e, h) => (handlers[e] = h), appendEntry: (type, data) => appended.push({ type, data }) });
-  handlers.session_start({}, {
+  handlers.session_start({ reason }, {
     sessionManager: { getBranch: () => branch },
     ui: { notify: (msg, level) => warnings.push(level) },
   });
@@ -65,6 +65,8 @@ class RunAgentContextTests(unittest.TestCase):
         self.harness.write_text(HARNESS)
 
     def run_pi(self, sessions, launched=None):
+        """sessions: (reason, entries) pairs, or entries alone for a startup."""
+        sessions = [s if isinstance(s, tuple) else ("startup", s) for s in sessions]
         # The state directory ignores XDG_STATE_HOME, which a restarted terminal may lack.
         env = dict(os.environ, HOME=str(self.home), XDG_STATE_HOME=str(self.root / "elsewhere"))
         env.pop("RUN_AGENT_CONTEXT_ID", None)
@@ -91,24 +93,36 @@ class RunAgentContextTests(unittest.TestCase):
 
     def test_new_session_after_resume_keeps_the_context(self):
         # Rex ran `pi --session <id>`, then the user started /new in the same process.
-        resumed, new = self.run_pi([[entry({"id": ID})], []])
+        resumed, new = self.run_pi([[entry({"id": ID})], ("new", [])])
         self.assertEqual(resumed["section"], "PROFILE")
         self.assertEqual(new["section"], "PROFILE")
         self.assertEqual(new["appended"], [{"type": "run-agent-context", "data": {"id": ID}}])
 
     def test_resume_into_another_session_keeps_its_own_profile(self):
         # /resume from a session with one profile into a session with another.
-        first, second = self.run_pi([[entry({"id": ID})], [entry({"id": OTHER})]])
+        first, second = self.run_pi([[entry({"id": ID})], ("resume", [entry({"id": OTHER})])])
         self.assertEqual(first["section"], "PROFILE")
         self.assertEqual(second["section"], "OTHER")
         self.assertEqual(second["appended"], [])  # its record is left as it was
 
     def test_launch_into_an_existing_session_records_the_launched_profile(self):
         # run-agent --profile X -- "" -- --session <id> of a session recorded with Y.
-        launch, new = self.run_pi([[entry({"id": OTHER})], [entry({"id": OTHER})]], launched=ID)
+        launch, new = self.run_pi([[entry({"id": OTHER})], ("resume", [entry({"id": OTHER})])], launched=ID)
         self.assertEqual(launch["section"], "PROFILE")
         self.assertEqual(launch["appended"], [{"type": "run-agent-context", "data": {"id": ID}}])
         self.assertEqual(new["section"], "OTHER")  # the launch only applies to its own session
+
+    def test_fork_without_a_record_inherits_the_context(self):
+        _, fork = self.run_pi([[entry({"id": ID})], ("fork", [])])
+        self.assertEqual(fork["section"], "PROFILE")
+        self.assertEqual(fork["appended"], [{"type": "run-agent-context", "data": {"id": ID}}])
+
+    def test_resume_into_a_session_without_a_record_adds_no_profile(self):
+        # e.g. /resume of a session started as plain pi: it must not gain this profile.
+        _, resumed, new = self.run_pi([[entry({"id": ID})], ("resume", []), ("new", [])])
+        self.assertIsNone(resumed["section"])
+        self.assertEqual(resumed["appended"], [])
+        self.assertIsNone(new["section"])  # /new follows the session it came from
 
     def test_older_path_record_in_the_state_dir_is_accepted(self):
         [run] = self.run_pi([[entry({"file": str(self.cache / f"context-{ID}.md")})]])

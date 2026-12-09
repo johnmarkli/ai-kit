@@ -21,10 +21,10 @@ const ID = /^[0-9a-f]{16}$/;
 const cacheDir = () => join(homedir(), ".local", "state", "run-agent");
 
 // Which context each session gets: a run-agent launch's ID for the session it
-// starts; otherwise the session's own record; otherwise (/new, or a session
-// without one) the context this process last used. A session's record is only
-// written when it has none or a launch changed it, so /resume never rewrites
-// another session's profile. Kept on globalThis because pi loads extensions
+// starts; otherwise the session's own record; otherwise, for /new and forks only,
+// the context this process last used. A session's record is only written when it
+// has none or a launch changed it, so /resume never adds or rewrites another
+// session's profile. Kept on globalThis because pi loads extensions
 // again for each session in the same process.
 const state = globalThis as { __runAgentLaunchId?: string; __runAgentContextId?: string };
 const launched = process.env[ENV];
@@ -60,7 +60,7 @@ function readContext(id: string): string | undefined {
 }
 
 export default function runAgentContext(pi: ExtensionAPI) {
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", (event, ctx) => {
 		let recorded: string | undefined;
 		let rejected = false;
 		for (const entry of ctx.sessionManager.getBranch()) {
@@ -70,10 +70,11 @@ export default function runAgentContext(pi: ExtensionAPI) {
 			}
 		}
 		if (rejected) ctx.ui?.notify?.("run-agent-context: ignored a session entry that isn't a run-agent context ID", "warning");
-		const id = state.__runAgentLaunchId ?? recorded ?? state.__runAgentContextId;
+		const inherits = event.reason === "new" || event.reason === "fork";
+		const id = state.__runAgentLaunchId ?? recorded ?? (inherits ? state.__runAgentContextId : undefined);
 		state.__runAgentLaunchId = undefined;
-		if (!id) return;
 		state.__runAgentContextId = id;
+		if (!id) return;
 		if (readContext(id) === undefined) {
 			ctx.ui?.notify?.(`run-agent-context: context ${id} is missing or not a private file; not applied`, "warning");
 		}
