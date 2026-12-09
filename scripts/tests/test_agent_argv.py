@@ -26,21 +26,37 @@ class AgentArgvTests(unittest.TestCase):
         self.prompt = self.root / "prompt.md"
         self.prompt.write_text(f"Task: run {MARKER} and report.\n")
 
-    def dry_run_command(self, *args):
+    def dry_run_command(self, *args, env=None):
         r = subprocess.run(
             ["bash", str(RUN_AGENT), "--dry-run", *args],
-            text=True, capture_output=True, check=False,
+            text=True, capture_output=True, check=False, env=env,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         return next(
             line for line in r.stdout.splitlines() if line.startswith("[dry-run] command:")
         )
 
+    def pi_command(self, with_extension):
+        agent_dir = self.root / ("agent-ext" if with_extension else "agent")
+        (agent_dir / "extensions").mkdir(parents=True)
+        if with_extension:
+            (agent_dir / "extensions/run-agent-context.ts").write_text("")
+        env = dict(os.environ, PI_CODING_AGENT_DIR=str(agent_dir))
+        return self.dry_run_command("--agent", "pi", "--profile", "indigo", "--", "hi", env=env)
+
     def test_pi_gets_context_by_path_not_contents(self):
-        command = self.dry_run_command("--agent", "pi", "--profile", "indigo", "--", "hi")
-        self.assertIn("--append-system-prompt /tmp/agent-context.", command)
-        self.assertNotIn("prefly", command)  # the indigo profile mentions prefly.sh
-        self.assertNotIn("AGENTS Core", command)
+        # A kept file, not a temp file, so a resumed pi still finds it.
+        kept = r"/\S+/run-agent/context-[0-9a-f]{16}\.md"
+        for with_extension, form in ((False, "--append-system-prompt "), (True, "RUN_AGENT_CONTEXT_FILE=")):
+            with self.subTest(with_extension=with_extension):
+                command = self.pi_command(with_extension)
+                self.assertRegex(command, form + kept)
+                self.assertNotIn("prefly", command)  # the indigo profile mentions prefly.sh
+                self.assertNotIn("AGENTS Core", command)
+
+    def test_pi_with_extension_has_no_resume_breaking_flag(self):
+        # pi repeats --append-system-prompt in its resume report, which Rex won't trust.
+        self.assertNotIn("--append-system-prompt", self.pi_command(True))
 
     def test_start_task_agent_passes_prompt_by_reference(self):
         repo = self.root / "repo"

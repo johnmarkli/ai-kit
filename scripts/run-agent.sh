@@ -359,10 +359,22 @@ case "$AGENT" in
 
     warn_skills_link "Pi" "$PI_SKILLS_LINK" "$ALL_SKILLS_DIR" "$PI_CREATE_HINT"
 
-    # Path, not contents: pi reads an existing path as a file, and the profile text
-    # stays out of argv where `pkill -f <word>` could match it. The file lives until
-    # this wrapper exits, which waits for pi.
-    CMD=(pi --append-system-prompt "$CTX_FILE")
+    # The context goes by path, not contents, so the profile text stays out of argv
+    # where `pkill -f <word>` could match it. The file is kept, named by its contents,
+    # so a resumed session still finds it.
+    CTX_SUM="$(shasum -a 256 "$CTX_FILE" | cut -c1-16)"
+    PI_CTX_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/run-agent/context-$CTX_SUM.md"
+    # With the run-agent-context extension, the path goes in the environment: pi
+    # repeats --append-system-prompt in the resume command it reports, and Rex only
+    # resumes a bare `pi --session <id>`. The extension records the path in the
+    # session for when it's resumed. Without the extension, fall back to the flag.
+    PI_CTX_EXTENSION="$PI_AGENT_DIR/extensions/run-agent-context.ts"
+    if [[ -e "$PI_CTX_EXTENSION" ]]; then
+      CMD=(env "RUN_AGENT_CONTEXT_FILE=$PI_CTX_FILE" pi)
+    else
+      echo "Note: $PI_CTX_EXTENSION is missing (run scripts/install.sh); pi sessions won't resume with their context after a terminal restart." >&2
+      CMD=(pi --append-system-prompt "$PI_CTX_FILE")
+    fi
     [[ ${#AGENT_ARGS[@]} -gt 0 ]] && CMD+=("${AGENT_ARGS[@]}")
     [[ -n "$PROMPT" ]] && CMD+=("$PROMPT")
 
@@ -376,6 +388,11 @@ case "$AGENT" in
     if [[ -z "$NO_UPDATE" ]]; then
       echo "Updating pi + extensions (skip with --no-update)..." >&2
       pi update --all >&2 || echo "Warning: pi update failed; launching anyway." >&2
+    fi
+
+    if [[ ! -f "$PI_CTX_FILE" ]]; then
+      mkdir -p "$(dirname "$PI_CTX_FILE")"
+      cp "$CTX_FILE" "$PI_CTX_FILE.$$" && mv "$PI_CTX_FILE.$$" "$PI_CTX_FILE"
     fi
 
     "${CMD[@]}"

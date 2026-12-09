@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Installs run-agent.sh as a first-class `run-agent` command for the current user.
+# Installs run-agent.sh as a first-class `run-agent` command for the current user,
+# and links pi's run-agent-context extension into the pi agent directory.
 #
 # Usage:
 #   ./scripts/install.sh                 # install as ~/.local/bin/run-agent
@@ -33,6 +34,8 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET="$SCRIPT_DIR/run-agent.sh"
 LINK="$BIN_DIR/$CMD_NAME"
+PI_EXT_TARGET="$(dirname "$SCRIPT_DIR")/extensions/pi/run-agent-context.ts"
+PI_EXT_LINK="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/extensions/run-agent-context.ts"
 
 if [[ ! -f "$TARGET" ]]; then
   echo "Cannot find run-agent.sh at: $TARGET" >&2
@@ -45,6 +48,10 @@ if [[ "$UNINSTALL" == "true" ]]; then
     echo "Removed: $LINK"
   else
     echo "Nothing to remove at: $LINK"
+  fi
+  if [[ -L "$PI_EXT_LINK" ]]; then
+    rm -f "$PI_EXT_LINK"
+    echo "Removed: $PI_EXT_LINK"
   fi
   exit 0
 fi
@@ -60,6 +67,14 @@ fi
 
 ln -sfn "$TARGET" "$LINK"
 echo "Installed: $LINK -> $TARGET"
+
+if [[ -e "$PI_EXT_LINK" && ! -L "$PI_EXT_LINK" ]]; then
+  echo "Not linking the pi extension over a non-symlink: $PI_EXT_LINK" >&2
+else
+  mkdir -p "$(dirname "$PI_EXT_LINK")"
+  ln -sfn "$PI_EXT_TARGET" "$PI_EXT_LINK"
+  echo "Installed: $PI_EXT_LINK -> $PI_EXT_TARGET"
+fi
 
 case ":$PATH:" in
   *":$BIN_DIR:"*)
