@@ -191,6 +191,31 @@ resolve_profile_files() {
   resolve_profile "$config_file" "$selected_profile"
 }
 
+# Whether pi will load the run-agent-context extension: it's installed, and the
+# agent flags neither turn extensions off nor point pi at another agent directory.
+pi_extension_usable() {
+  local ext="$PI_AGENT_DIR/extensions/run-agent-context.ts" arg
+  if [[ ! -e "$ext" ]]; then
+    echo "Note: $ext is missing (run scripts/install.sh); pi sessions won't resume with their context after a terminal restart." >&2
+    return 1
+  fi
+  for arg in "${AGENT_ARGS[@]+"${AGENT_ARGS[@]}"}"; do
+    case "$arg" in
+      -ne|--no-extensions|--agent-dir|--agent-dir=*) return 1 ;;
+    esac
+  done
+}
+
+# A 16-hex-digit ID for a context file's contents.
+context_id() {
+  local sum
+  if command -v shasum >/dev/null; then sum="$(shasum -a 256 "$1")"
+  elif command -v sha256sum >/dev/null; then sum="$(sha256sum "$1")"
+  else return 1
+  fi
+  echo "${sum:0:16}"
+}
+
 print_dry_run() {
   local agent_name="$1"
   local skills_link="$2"
@@ -359,21 +384,19 @@ case "$AGENT" in
 
     warn_skills_link "Pi" "$PI_SKILLS_LINK" "$ALL_SKILLS_DIR" "$PI_CREATE_HINT"
 
-    # The context goes by path, not contents, so the profile text stays out of argv
-    # where `pkill -f <word>` could match it. The file is kept, named by its contents,
-    # so a resumed session still finds it.
-    CTX_SUM="$(shasum -a 256 "$CTX_FILE" | cut -c1-16)"
-    PI_CTX_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/run-agent/context-$CTX_SUM.md"
-    # With the run-agent-context extension, the path goes in the environment: pi
-    # repeats --append-system-prompt in the resume command it reports, and Rex only
-    # resumes a bare `pi --session <id>`. The extension records the path in the
-    # session for when it's resumed. Without the extension, fall back to the flag.
-    PI_CTX_EXTENSION="$PI_AGENT_DIR/extensions/run-agent-context.ts"
-    if [[ -e "$PI_CTX_EXTENSION" ]]; then
-      CMD=(env "RUN_AGENT_CONTEXT_FILE=$PI_CTX_FILE" pi)
+    # The context goes by reference, never contents, so the profile text stays out of
+    # argv where `pkill -f <word>` could match it. With the run-agent-context extension
+    # (see README), it's an ID in the environment, so a terminal can resume the session;
+    # otherwise it's the temp file via --append-system-prompt, which can't be resumed.
+    PI_CTX_ID=""
+    if pi_extension_usable; then
+      PI_CTX_ID="$(context_id "$CTX_FILE")" || echo "Note: no shasum or sha256sum; using --append-system-prompt." >&2
+    fi
+    if [[ -n "$PI_CTX_ID" ]]; then
+      PI_CTX_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/run-agent/context-$PI_CTX_ID.md"
+      CMD=(env "RUN_AGENT_CONTEXT_ID=$PI_CTX_ID" pi)
     else
-      echo "Note: $PI_CTX_EXTENSION is missing (run scripts/install.sh); pi sessions won't resume with their context after a terminal restart." >&2
-      CMD=(pi --append-system-prompt "$PI_CTX_FILE")
+      CMD=(pi --append-system-prompt "$CTX_FILE")
     fi
     [[ ${#AGENT_ARGS[@]} -gt 0 ]] && CMD+=("${AGENT_ARGS[@]}")
     [[ -n "$PROMPT" ]] && CMD+=("$PROMPT")
@@ -390,9 +413,10 @@ case "$AGENT" in
       pi update --all >&2 || echo "Warning: pi update failed; launching anyway." >&2
     fi
 
-    if [[ ! -f "$PI_CTX_FILE" ]]; then
-      mkdir -p "$(dirname "$PI_CTX_FILE")"
-      cp "$CTX_FILE" "$PI_CTX_FILE.$$" && mv "$PI_CTX_FILE.$$" "$PI_CTX_FILE"
+    # Kept, private, and named by its contents (one file per distinct context).
+    if [[ -n "$PI_CTX_ID" && ! -f "$PI_CTX_FILE" ]]; then
+      (umask 077; mkdir -p "$(dirname "$PI_CTX_FILE")" &&
+        cp "$CTX_FILE" "$PI_CTX_FILE.$$" && mv "$PI_CTX_FILE.$$" "$PI_CTX_FILE")
     fi
 
     "${CMD[@]}"

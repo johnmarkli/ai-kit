@@ -19,16 +19,19 @@ Minimal, repo-agnostic setup for reusable AI coding-agent context.
 1. Resolves a profile from `agents/profiles.yaml` (default: `default`)
 2. Builds a temporary runtime context file by concatenating profile files
 3. Launches the selected agent with that context appended as system prompt (`--append-system-prompt`).
-   For `pi` with the `run-agent-context` extension installed, the context file goes in
-   `RUN_AGENT_CONTEXT_FILE` instead, kept under `~/.local/state/run-agent/`. pi repeats
-   `--append-system-prompt` in the resume command it reports to the terminal, and Rex only
-   resumes a bare `pi --session <id>`; the extension records the file in the session so a
-   resumed pi keeps its context.
+   For `pi` with the `run-agent-context` extension installed, it passes a context ID in
+   `RUN_AGENT_CONTEXT_ID` instead, for the file `~/.local/state/run-agent/context-<id>.md`.
+   Why: pi repeats `--append-system-prompt` in the resume command it reports to the
+   terminal, and Rex only resumes a bare `pi --session <id>` (a pi rule with flags can't
+   work either, since pi rewrites its process title). The extension records the ID in the
+   session, so a pi that Rex resumes after a restart keeps its context. It falls back to
+   the flag when the extension is missing or the agent flags include `--no-extensions`,
+   `-ne` or `--agent-dir`.
 4. For `pi`, relies on native skills discovery from `~/.pi/agent/skills`
 5. For `claude`, relies on native skills discovery from `~/.claude/skills`
 6. For `omp`, relies on native skills discovery from `~/.omp/agent/skills`
 7. Auto-creates a missing skills symlink and warns if it is misconfigured
-8. Cleans up the temp file automatically (pi's kept copy is named by its contents, so there's one per profile)
+8. Cleans up the temp file automatically (pi's kept copy is private and named by its contents: one file per distinct context)
 
 This keeps instructions out of target repos and injects context only at runtime.
 

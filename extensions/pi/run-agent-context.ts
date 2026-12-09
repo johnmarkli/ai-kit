@@ -1,55 +1,86 @@
 /**
- * run-agent context: adds the profile context that run-agent composed to pi's
- * system prompt, and keeps it when the session is resumed.
+ * Adds the profile context run-agent composed to pi's system prompt, and keeps it
+ * when the session is resumed without run-agent (e.g. Rex runs `pi --session <id>`).
+ * See README.md, "What run-agent.sh does", for why it isn't passed as a flag.
  *
- * run-agent passes the context file in RUN_AGENT_CONTEXT_FILE instead of
- * `--append-system-prompt <file>`. pi repeats that flag in the resume command it
- * reports to the terminal (OSC 7577), and Rex only trusts a bare
- * `pi --session <id>`, so agents started with the flag never came back after a
- * restart. Without the flag, Rex resumes `pi --session <id>`; the environment
- * variable is gone by then, so the file is also recorded in the session and read
- * back from there.
- *
- * Install: symlink into ~/.pi/agent/extensions/ (scripts/install.sh does this).
+ * run-agent passes a context ID in RUN_AGENT_CONTEXT_ID; the text lives in
+ * run-agent's state directory as context-<id>.md. Only the ID is recorded in the
+ * session, so a session file can't point this extension at another file.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-const ENV = "RUN_AGENT_CONTEXT_FILE";
+const ENV = "RUN_AGENT_CONTEXT_ID";
 const ENTRY = "run-agent-context";
 const SECTION = "agent_context";
+const ID = /^[0-9a-f]{16}$/;
 
-// The file this pi process was started with. Kept on globalThis because pi loads
-// extensions again for each new, resumed or forked session in the same process.
-const state = globalThis as { __runAgentContextFile?: string };
-if (process.env[ENV]) {
-	state.__runAgentContextFile = process.env[ENV];
-	// Keep it from leaking into programs pi starts, such as a nested pi.
-	delete process.env[ENV];
+const cacheDir = () =>
+	join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "run-agent");
+
+// The context applies to the whole pi process, as --append-system-prompt did: it
+// stays across /new, /resume and forks. Kept on globalThis because pi loads
+// extensions again for each session in the same process.
+const state = globalThis as { __runAgentContextId?: string };
+const launched = process.env[ENV];
+if (launched && ID.test(launched)) state.__runAgentContextId = launched;
+// Keep it from leaking into programs pi starts, such as a nested pi.
+delete process.env[ENV];
+
+// The ID a session entry names. Older entries stored the file's path; those count
+// only if the path is a context file in the state directory.
+function recordedId(data: unknown): string | undefined {
+	const { id, file } = (data ?? {}) as { id?: unknown; file?: unknown };
+	if (typeof id === "string") return ID.test(id) ? id : undefined;
+	if (typeof file === "string" && dirname(file) === cacheDir()) {
+		return /^context-([0-9a-f]{16})\.md$/.exec(basename(file))?.[1];
+	}
+	return undefined;
+}
+
+// The context text, or undefined unless it's a regular file owned by this user.
+// O_NOFOLLOW refuses a symlink in place of the file.
+function readContext(id: string): string | undefined {
+	let fd: number | undefined;
+	try {
+		fd = openSync(join(cacheDir(), `context-${id}.md`), constants.O_RDONLY | constants.O_NOFOLLOW);
+		const st = fstatSync(fd);
+		if (!st.isFile() || (process.getuid && st.uid !== process.getuid())) return undefined;
+		return readFileSync(fd, "utf8");
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
 }
 
 export default function runAgentContext(pi: ExtensionAPI) {
-	let file: string | undefined;
-
 	pi.on("session_start", (_event, ctx) => {
 		let recorded: string | undefined;
+		let rejected = false;
 		for (const entry of ctx.sessionManager.getBranch()) {
 			if (entry.type === "custom" && entry.customType === ENTRY) {
-				recorded = (entry.data as { file?: string } | undefined)?.file;
+				recorded = recordedId(entry.data);
+				rejected = recorded === undefined;
 			}
 		}
-		// A run-agent launch wins over what the session recorded; a resume
-		// without it (the terminal ran `pi --session <id>`) uses the record.
-		file = state.__runAgentContextFile ?? recorded;
-		if (file && file !== recorded) pi.appendEntry(ENTRY, { file });
+		if (rejected) ctx.ui?.notify?.("run-agent-context: ignored a session entry that isn't a run-agent context ID", "warning");
+		const id = state.__runAgentContextId ?? recorded;
+		if (!id) return;
+		state.__runAgentContextId = id;
+		if (readContext(id) === undefined) {
+			ctx.ui?.notify?.(`run-agent-context: context ${id} is missing or not a private file; not applied`, "warning");
+		}
+		if (id !== recorded) pi.appendEntry(ENTRY, { id });
 	});
 
 	pi.on("before_agent_start", (event) => {
+		const id = state.__runAgentContextId;
+		const text = id ? readContext(id) : undefined;
 		const sections = event.systemPromptOptions.sections;
-		if (file && existsSync(file)) {
-			sections[SECTION] = readFileSync(file, "utf8");
-		} else {
-			delete sections[SECTION];
-		}
+		if (text !== undefined) sections[SECTION] = text;
+		else delete sections[SECTION];
 	});
 }

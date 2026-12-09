@@ -49,9 +49,12 @@ if [[ "$UNINSTALL" == "true" ]]; then
   else
     echo "Nothing to remove at: $LINK"
   fi
-  if [[ -L "$PI_EXT_LINK" ]]; then
+  # Shared by every alias and checkout: remove it only if it's this checkout's.
+  if [[ -L "$PI_EXT_LINK" && "$(readlink "$PI_EXT_LINK")" == "$PI_EXT_TARGET" ]]; then
     rm -f "$PI_EXT_LINK"
     echo "Removed: $PI_EXT_LINK"
+  elif [[ -e "$PI_EXT_LINK" || -L "$PI_EXT_LINK" ]]; then
+    echo "Left in place (not this checkout's): $PI_EXT_LINK"
   fi
   exit 0
 fi
