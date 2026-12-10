@@ -603,13 +603,19 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.assert_rex_untouched()
         self.assertTrue(other.exists())
 
-    def test_rex_refuses_checkout_recreated_for_another_branch(self):
-        # T1: same path, different checkout: the record's branch no longer matches.
-        self.use_rex(branch="someone/else")
-        r, _ = self.run_rex("--execute")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("was recorded for someone/else", r.stderr)
-        self.assert_rex_untouched()
+    def test_rex_task_that_moved_to_a_new_branch_is_checked_on_its_current_branch(self):
+        # An earlier branch of the same ticket, squash-merged and deleted on the remote.
+        earlier = self.branch.rsplit("-", 1)[0] + "-earlier"
+        git(self.repo, "branch", earlier, "main")
+        git(self.repo, "push", "-q", "-u", "origin", earlier)
+        git(self.repo, "push", "-q", "origin", "--delete", earlier)
+        git(self.repo, "fetch", "-q", "--prune")
+        self.use_rex(branch=earlier)
+        r, out = self.run_rex()
+        self.assertEqual((r.returncode, out["status"]), (0, "ready"), r.stderr)
+        notes = " ".join(out["notes"])
+        self.assertIn(f"recorded for branch {earlier}; the worktree is now on {self.branch}", notes)
+        self.assertIn(f"branch -D {earlier}", notes)
 
     def test_rex_matching_worktree_flag_is_accepted(self):
         self.use_rex()

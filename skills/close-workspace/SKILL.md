@@ -58,6 +58,11 @@ An open PR with green CI, resolved threads, and nothing local is **not** a block
 but the local branch is kept until the PR closes (easy to resume). `notes` in the JSON
 lists anything deliberately kept.
 
+A task may move on to new branches in its worktree (one PR after another). The tab and
+worktree identify it; the checks apply to the branch it's on now, and `notes` lists the
+recorded branch and earlier branches of the same ticket whose remote branch is gone.
+Offer to delete those (the note has the command); don't delete them unasked.
+
 ## 2. Judgment checks (the script can't see these)
 Treat each as a blocker when it applies:
 - **Unfinished conversation:** if running inside the target workspace, scan your own

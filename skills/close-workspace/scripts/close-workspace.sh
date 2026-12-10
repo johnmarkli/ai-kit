@@ -183,10 +183,6 @@ fi
 
 BRANCH="$(git -C "$WT" symbolic-ref --short -q HEAD || true)"
 case "$BRANCH" in main|master) die "worktree is on $BRANCH; refusing" ;; esac
-# A checkout recreated at the recorded path for other work isn't this tab's.
-if [ "$BACKEND" = rex ] && [ "$BRANCH" != "$REC_BRANCH" ]; then
-  die "worktree $WT is on ${BRANCH:-a detached HEAD}, but tab $WS was recorded for $REC_BRANCH; nothing changed"
-fi
 HEAD_SHA="$(git -C "$WT" rev-parse HEAD)"
 
 # --- local state ---
@@ -318,6 +314,21 @@ check_worktree_users() {
 # Temp dirs (/tmp/<branch>, /tmp/<branch-with-dashes>) can be shared across repos and
 # branches, so they're never deleted automatically; list them for the user.
 NOTES=()
+# A task may move on to new branches in its worktree (one PR after another), so the
+# tab + worktree identify it and the checks below apply to the current branch.
+if [ "$BACKEND" = rex ] && [ "$BRANCH" != "$REC_BRANCH" ]; then
+  NOTES+=("tab $WS was recorded for branch $REC_BRANCH; the worktree is now on ${BRANCH:-a detached HEAD}")
+fi
+# Earlier branches of the same ticket whose remote branch is gone (e.g. squash-merged):
+# listed, never deleted automatically.
+KEY="$(grep -oiE '[a-z]{2,}-[0-9]{2,}' <<<"$BRANCH" | head -1 || true)"
+if [ -n "$KEY" ]; then
+  while read -r b track; do
+    [ "$b" != "$BRANCH" ] && [ "$track" = "[gone]" ] || continue
+    grep -qiF -- "$KEY" <<<"$b" || continue
+    NOTES+=("earlier $KEY branch $b: remote branch gone; delete with git -C $REPO_ROOT branch -D $b")
+  done < <(git -C "$REPO_ROOT" for-each-ref --format='%(refname:short) %(upstream:track)' refs/heads)
+fi
 if [ -n "$BRANCH" ]; then
   for d in "/tmp/$BRANCH" "/tmp/${BRANCH//\//-}"; do
     [ -d "$d" ] || continue
@@ -347,7 +358,7 @@ if [ "$EXECUTE" = 0 ]; then report ready; exit 0; fi
   || die "worktree changed since the check; nothing changed, re-run"
 [ -z "$(check_ignored)" ] \
   || die "ignored files changed since the check; nothing changed, re-run"
-[ "$BACKEND" != rex ] || [ "$(git -C "$WT" symbolic-ref --short -q HEAD || true)" = "$REC_BRANCH" ] \
+[ "$(git -C "$WT" symbolic-ref --short -q HEAD || true)" = "$BRANCH" ] \
   || die "branch changed since the check; nothing changed, re-run"
 # Rex: mark the record first, so an interrupted close can be finished by a re-run.
 [ "$BACKEND" != rex ] || bash "$MUX" register-session "$WS" --closing

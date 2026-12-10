@@ -625,6 +625,8 @@ case "$sub" in
     # (new-session/new-tab --worktree) record {session, window, worktree, branch} per
     # tab here, keyed by window id, and close-workspace closes only recorded tabs.
     # A worktree has at most one tab: a relaunch moves its record to the new tab.
+    # The branch is informational: re-registering a tab whose task moved on to a new
+    # branch updates it (keeping created_at).
     # Records are never pruned automatically (Rex can't list every tab atomically, so
     # a tab moved mid-scan would look gone); close-workspace removes them, and
     # leftovers from tabs closed by hand are harmless (unregister-session to tidy).
@@ -698,13 +700,16 @@ case "$sub" in
         else
           wt="$(cd "${2:?register-session: WORKTREE required}" && pwd -P)" || die "no such worktree: $2"
           branch="$(git -C "$wt" symbolic-ref --short -q HEAD)" || die "worktree has no branch: $wt"
+          created=""
           if [[ -e "$reg" ]]; then
             old="$(jq -r '.worktree // ""' "$reg" 2>/dev/null)"
             [[ "$old" = "$wt" ]] || die "$win is already recorded for another worktree: $old"
-            old_branch="$(jq -r '.branch // ""' "$reg" 2>/dev/null)"
-            [[ "$old_branch" = "$branch" ]] ||
-              die "$win is already recorded for branch $old_branch, not $branch"
-            exit 0   # same binding: keep the record as is (including a closing mark)
+            # Same tab and worktree: keep the record (including a closing mark). A task
+            # that moved on to a new branch only updates the branch, keeping created_at.
+            [[ "$(jq -r '.branch // ""' "$reg" 2>/dev/null)" != "$branch" ]] || exit 0
+            [[ "$(jq -r '.closing // false' "$reg")" != true ]] ||
+              die "$win is being closed; finish that close-workspace first"
+            created="$(jq -r '.created_at // ""' "$reg")"
           fi
           # --unused (task launches): claim the worktree only if nothing but the new tab
           # (process tree under PID) and its launchers works in it. Checked under the
@@ -746,16 +751,15 @@ case "$sub" in
             [[ -f "$f" && ! -L "$f" && "$f" != "$reg" ]] || continue
             [[ "$(jq -r '.worktree // ""' "$f" 2>/dev/null)" = "$wt" ]] || continue
             ow="$(jq -r '.window_id // ""' "$f")"
-            old_branch="$(jq -r '.branch // ""' "$f" 2>/dev/null)"
-            [[ "$old_branch" = "$branch" ]] ||
-              die "$wt is recorded for branch $old_branch in tab $ow, not $branch"
             [[ "$(jq -r '.closing // false' "$f")" != true ]] ||
               die "$wt is being closed (tab $ow); finish that close-workspace first"
             replaced+=("$f")
           done
           endpoint="$(rex whoami --json 2>/dev/null | jq -r '.endpoint // ""')" || endpoint=""
           new="$(jq -nc --arg s "$id" --arg win "$win" --arg w "$wt" --arg b "$branch" --arg e "$endpoint" \
-                 '{session_id:$s, window_id:$win, worktree:$w, branch:$b, created_at:(now | todate)}
+                 --arg c "${created:-}" \
+                 '{session_id:$s, window_id:$win, worktree:$w, branch:$b,
+                   created_at:(if $c == "" then now | todate else $c end)}
                   + (if $e == "" then {} else {endpoint:$e} end)')"
         fi
         # Publish the new record before dropping the one it replaces, so a failure
