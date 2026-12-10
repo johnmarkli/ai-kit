@@ -98,7 +98,7 @@ Shall I go ahead?
 
 Then stop and wait. Once the user approves, implement the plan with the repo's normal
 PR workflow. Keep the finding numbers in the commit body and the PR reply, so the
-reviewer can match each fix to its finding.
+reviewer can match each fix to its finding. Keep them out of the code itself (see Rules).
 
 ## Rules
 - Never answer prompts in the reviewer's pane, and never send it keys or text. This
@@ -106,3 +106,7 @@ reviewer can match each fix to its finding.
 - Don't copy PHI or secrets from the review output into the plan, commits, or PR text.
 - Don't inflate severities, and don't drop a finding silently: every finding ends up
   in a fix, a decision, or "not addressing" with a reason.
+- Don't reference the review in code, test or doc comments: no finding IDs ("C2:",
+  "per review"), no "the reviewer found…". A comment explains the code as it now is,
+  for someone who never saw the review. The review mapping belongs only in the commit
+  body and the PR reply.
