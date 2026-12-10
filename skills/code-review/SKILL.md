@@ -51,11 +51,11 @@ If context is missing, ask concise clarifying questions.
 
 6. Check tests and observability
 - Check that the behaviour that matters and is likely to break is tested, ideally
-  through the public entry point. Ask for a test only for high-risk untested
-  behaviour; for rare edge cases or races, a one-off verification noted in the PR is
-  enough. See `../tdd/SKILL.md` ("What Earns a Test").
-- Flag redundant tests too: near-duplicates, tests of fakes or message wording, and
-  test diffs much larger than the code they cover.
+  through the public entry point. Ask for a test where untested behaviour is high-risk
+  (data, security, money, PHI), even if the trigger is rare; for low-risk edge cases
+  or races, a one-off verification noted in the PR is enough.
+- Flag redundant or disproportionate tests too. Both follow `../tdd/SKILL.md`
+  ("What Earns a Test", "Bug Fixes").
 - Ensure errors are surfaced with actionable logs/metrics.
 
 7. Evaluate maintainability

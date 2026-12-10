@@ -41,11 +41,13 @@ Default guidance for working with TypeScript (`.ts` / `.tsx`) code in this repos
 ## Testing defaults
 
 - Test behavior changes that matter, minimally: few tests at the public boundary,
-  cases over copies, tests smaller than the change (tdd skill, "What Earns a Test").
+  cases over copies; tests outgrowing the change are a prompt to trim duplication,
+  not a cap (tdd skill, "What Earns a Test").
 - Prefer deterministic tests and stable fixtures.
 - Cover runtime behavior and important type-level guarantees where practical.
-- For bugfixes, add a regression test when the bug is likely to recur; otherwise
-  verify the fix once and note how in the PR.
+- For bugfixes, add a regression test when the bug is likely to recur or the failure
+  is consequential (data, security, money, PHI); otherwise verify the fix once and
+  note how in the PR.
 
 ## Validation checklist (TypeScript)
 

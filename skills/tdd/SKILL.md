@@ -19,12 +19,13 @@ code path.
 ## When to Use
 
 Test first for:
-- New features and behaviour changes
-- Bug fixes that are likely to recur (see Bug Fixes)
+- New features and behaviour changes, including behaviour driven by configuration,
+  prompts or skills (e.g. an access default)
+- Bug fixes that need a lasting guard (see Bug Fixes)
 - Refactors of code without coverage, when the refactor is risky
 
-Don't write tests for:
-- Documentation, skills, prompts, configuration
+Don't write tests for changes that don't alter behaviour:
+- Wording in documentation, skills or prompts; cosmetic configuration
 - Generated code and throwaway prototypes
 - Trivial wiring, renames, or code an existing test already exercises
 
@@ -59,25 +60,31 @@ Don't test:
 - Exact error or log message wording (check the outcome; match a key phrase at most)
 - Behaviour of fakes, mocks, or third-party libraries
 - Implementation details a refactor would change without changing behaviour
-- Rare races and unlikely interleavings with elaborate fixtures; reason about them,
-  verify once, and note it in the PR instead (see Bug Fixes)
+- Low-risk rare races and unlikely interleavings that need elaborate fixtures; reason
+  about them, verify once, and note it in the PR instead (see Bug Fixes)
 
 ## Bug Fixes
 
-Reproduce the bug first (a failing test or a quick scripted reproduction).
-- **Keep a regression test** when the bug is likely to come back and the test is short.
+Reproduce the bug first (a failing test or a quick scripted reproduction). Risk, not
+rarity or test size, decides what happens next:
+- **Consequential failures** (data loss or corruption, security or access control,
+  money, PHI): keep the smallest lasting regression test, even if the trigger is rare
+  or the setup is larger than usual. If no reliable test is feasible, say so in the PR
+  and name the remaining risk.
+- **Likely to recur:** keep a short regression test.
 - **Otherwise verify once and say so in the PR:** how it was reproduced and that the fix
-  resolves it. Rare edge cases and races usually belong here.
+  resolves it. Low-risk rare edge cases and races usually belong here.
 
 The same applies to review findings: a finding is fixed and verified; it doesn't
 automatically earn a permanent test.
 
 ## Budget
 
-As a rough guide, a change's tests should be **smaller than the change itself**. If the
-test diff is larger than the code diff, trim before opening the PR: merge near-duplicate
-tests into cases, drop tests that re-check what another test covers, and move rare-case
-checks to a one-off verification.
+As a rough guide, a change's tests should be **smaller than the change itself**. This is
+a prompt to look, not a cap: if the test diff is larger, check for near-duplicate tests
+to merge into cases, tests that re-check what another covers, and low-risk rare-case
+checks that a one-off verification would do. Tests that earn their place stay, even when
+they outweigh a small fix.
 
 ## Anti-Patterns
 
