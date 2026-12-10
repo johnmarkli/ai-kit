@@ -58,6 +58,13 @@ An open PR with green CI, resolved threads, and nothing local is **not** a block
 but the local branch is kept until the PR closes (easy to resume). `notes` in the JSON
 lists anything deliberately kept.
 
+A task may move on to new branches in its worktree (one PR after another). The tab and
+worktree identify it; the checks apply to the branch it's on now (Rex refuses a
+detached HEAD), and `notes` names the recorded branch. `notes` also lists possible
+earlier branches of the same ticket (a best-effort match on the first key in the branch
+name) whose remote branch is gone. Gone doesn't prove merged: mention them so the user
+can check and delete them; don't delete them yourself.
+
 ## 2. Judgment checks (the script can't see these)
 Treat each as a blocker when it applies:
 - **Unfinished conversation:** if running inside the target workspace, scan your own
@@ -80,7 +87,7 @@ Treat each as a blocker when it applies:
 ```bash
 <skill-dir>/scripts/close-workspace.sh --workspace <ws> [--worktree <path>] [--gh-repo <owner/name>] --execute
 ```
-  It re-runs every check and re-verifies HEAD, a clean tree, and ignored files just
+  It re-runs every check and re-verifies the branch, HEAD, a clean tree, and ignored files just
   before acting, then
   removes the worktree (no `--force`), deletes the local branch only if the PR isn't
   open, it isn't checked out elsewhere, and it still points at the checked commit,

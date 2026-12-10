@@ -815,7 +815,7 @@ class AgentMuxTests(unittest.TestCase):
         lock.rmdir()
         self.assertEqual(self.mux("register-session", "window:w1", "--closing").returncode, 0)
 
-    def test_rex_tab_record_reregistering_keeps_closing_and_refuses_rebinding(self):
+    def test_rex_tab_record_reregistering_keeps_closing_and_follows_branch_moves(self):
         self.env["XDG_STATE_HOME"] = str(self.root / "state")
         wt, other = self.git_worktree(), self.git_worktree("b")
         self.mux("register-session", "session:s1", str(wt), "--window", "window:w1")
@@ -826,10 +826,21 @@ class AgentMuxTests(unittest.TestCase):
         r = self.mux("register-session", "session:s1", str(other), "--window", "window:w1")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("already recorded for another worktree", r.stderr)
+        # A task that moves on to a new branch: refused mid-close, else the branch is
+        # updated in place, keeping created_at.
         subprocess.run(["git", "-C", str(wt), "checkout", "-q", "-b", "other/branch"], check=True)
         r = self.mux("register-session", "session:s1", str(wt), "--window", "window:w1")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("already recorded for branch me/task", r.stderr)
+        self.assertIn("being closed", r.stderr)
+        self.mux("unregister-session", "window:w1")
+        self.mux("register-session", "session:s1", str(wt), "--window", "window:w1")
+        reg = self.root / "state/ai-kit/rex-sessions/window_w1.json"
+        created = "2000-01-01T00:00:00Z"
+        reg.write_text(json.dumps({**json.loads(reg.read_text()), "created_at": created}))
+        subprocess.run(["git", "-C", str(wt), "checkout", "-q", "-b", "third/branch"], check=True)
+        again = self.mux("register-session", "session:s1", str(wt), "--window", "window:w1")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        rec = json.loads(self.mux("session-record", "window:w1").stdout)
+        self.assertEqual((rec["branch"], rec["created_at"]), ("third/branch", created))
 
     def test_rex_session_record_refuses_unsafe_storage(self):
         wt = self.git_worktree()
