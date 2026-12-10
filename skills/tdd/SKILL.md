@@ -9,67 +9,80 @@ description: Use when creating a plan, implementing any feature or bugfix, befor
 
 Write the test first. Watch it fail. Write minimal code to pass.
 
-**Core principle:** If you didn't watch the test fail, you don't know if it tests the right thing.
+**Core principle:** if you didn't watch the test fail, you don't know if it tests the
+right thing.
+
+**Second principle:** tests have a cost (reading, upkeep, slower changes). Write the
+fewest tests that give real confidence in the behaviour that matters, not one per
+code path.
 
 ## When to Use
 
-**Always:**
-- New features
-- Bug fixes
-- Refactoring
-- Behavior changes
-- Data model changes
+Test first for:
+- New features and behaviour changes
+- Bug fixes that are likely to recur (see Bug Fixes)
+- Refactors of code without coverage, when the refactor is risky
 
-**Exceptions (ask your human partner):**
-- Throwaway prototypes
-- Generated code
-- Configuration files
-- Documentation
-
-Thinking "skip TDD just this once"? Ignore that thought.
-
-## The Iron Law
-
-```
-NO PRODUCTION CODE WITHOUT A FAILING TEST FIRST
-```
-
-Write code before the test? Delete it. Start over.
-
-**No exceptions:**
-- Don't keep it as "reference"
-- Don't "adapt" it while writing tests
-- Don't look at it
-- Delete means delete
-
-Implement fresh from tests. Period.
+Don't write tests for:
+- Documentation, skills, prompts, configuration
+- Generated code and throwaway prototypes
+- Trivial wiring, renames, or code an existing test already exercises
 
 ## Red-Green-Refactor
 
 ```
-1. RED: Write a failing test that defines the desired behaviour
-2. GREEN: Write the minimum code to make the tests pass
-3. REFACTOR: Clean up the code while keeping the tests passing
-4. REPEAT: For the next test
+1. RED: write a failing test for the behaviour (or add a case to an existing test)
+2. GREEN: write the minimum code to make it pass
+3. REFACTOR: clean up while the tests stay green
+4. REPEAT: only for behaviour the tests don't cover yet
 ```
 
-## Debugging Integration
+Write the test before the code. If code came first, write the test and check that it
+fails without the change (revert or stub it) before relying on it.
 
-Bug found? Write failing test reproducing it. Follow TDD cycle. Test proves fix and prevents regression.
+## What Earns a Test
 
-Never fix bugs without a test.
+Add a test only when all of these hold:
+1. **It protects behaviour someone relies on:** a caller, a user, a documented contract.
+2. **It could plausibly break:** real logic, edge cases that occur in practice, past bugs.
+3. **No existing test already covers it.**
 
-## Testing Anti-Patterns
+Prefer:
+- **The highest boundary that's still fast:** test through the public entry point (CLI,
+  script, API, component) rather than each helper. One test there often covers what
+  several unit tests would.
+- **Cases over copies:** extend an existing test with a case (table, subtest,
+  parametrize) instead of a near-duplicate test.
+- **One happy path plus the edge cases that matter**, not every combination.
 
-- Testing mock behavior instead of real behavior
-- Adding test-only methods to production classes
-- Mocking without understanding dependencies
+Don't test:
+- Exact error or log message wording (check the outcome; match a key phrase at most)
+- Behaviour of fakes, mocks, or third-party libraries
+- Implementation details a refactor would change without changing behaviour
+- Rare races and unlikely interleavings with elaborate fixtures; reason about them,
+  verify once, and note it in the PR instead (see Bug Fixes)
 
-## Final Rule
+## Bug Fixes
 
-```
-Production code → test exists and failed first
-Otherwise → not TDD
-```
+Reproduce the bug first (a failing test or a quick scripted reproduction).
+- **Keep a regression test** when the bug is likely to come back and the test is short.
+- **Otherwise verify once and say so in the PR:** how it was reproduced and that the fix
+  resolves it. Rare edge cases and races usually belong here.
 
-No exceptions without your human partner's permission.
+The same applies to review findings: a finding is fixed and verified; it doesn't
+automatically earn a permanent test.
+
+## Budget
+
+As a rough guide, a change's tests should be **smaller than the change itself**. If the
+test diff is larger than the code diff, trim before opening the PR: merge near-duplicate
+tests into cases, drop tests that re-check what another test covers, and move rare-case
+checks to a one-off verification.
+
+## Anti-Patterns
+
+- Testing mock behaviour instead of real behaviour
+- Adding test-only methods or flags to production code
+- Mocking without understanding the dependency
+- A new test per review finding or per code path
+- Fixtures more complex than the code under test

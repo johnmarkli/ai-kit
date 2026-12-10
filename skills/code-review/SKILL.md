@@ -50,9 +50,13 @@ If context is missing, ask concise clarifying questions.
 - Retry storms, missing circuit breakers/timeouts.
 
 6. Check tests and observability
-- Ensure tests cover changed behavior and edge cases.
+- Check that the behaviour that matters and is likely to break is tested, ideally
+  through the public entry point. Ask for a test only for high-risk untested
+  behaviour; for rare edge cases or races, a one-off verification noted in the PR is
+  enough. See `../tdd/SKILL.md` ("What Earns a Test").
+- Flag redundant tests too: near-duplicates, tests of fakes or message wording, and
+  test diffs much larger than the code they cover.
 - Ensure errors are surfaced with actionable logs/metrics.
-- Call out missing tests explicitly.
 
 7. Evaluate maintainability
 - Naming clarity, complexity, cohesion (duplication: see step 8).
