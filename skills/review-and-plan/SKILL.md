@@ -1,6 +1,6 @@
 ---
 name: review-and-plan
-description: Reuse this workspace's existing reviewer pane, or open a pi reviewer using openai/gpt-6.2-sol in a herdr or Rex pane to the left by forking the current pi conversation; run correctness and concision reviews of the current PR, wait for both passes, then verify findings and plan a response without implementing. Use when asked to launch a peer review and plan fixes, or review and simplify the current PR with another agent. Requires pi inside herdr or Rex.
+description: Reuse this workspace's existing reviewer pane, or open a pi reviewer using openai/gpt-6.2-sol in a herdr or Rex pane to the left (forking the current pi conversation when it's short); run correctness and concision reviews of the current PR, wait for both passes, then verify findings and plan a response without implementing. Use when asked to launch a peer review and plan fixes, or review and simplify the current PR with another agent. Requires pi inside herdr or Rex.
 ---
 
 # Review and Plan
@@ -20,10 +20,10 @@ calling `herdr` or `rex` directly.
 ## 1. Establish the snapshot
 
 - Require `bash "$MUX" backend` to succeed (herdr: `HERDR_ENV=1` + `HERDR_PANE_ID`;
-  Rex: `REX_BLOCK`). Launching a *new* reviewer also needs a readable
-  `PI_SESSION_FILE` from a pi `bash` tool call; if it's unavailable (including an
-  ephemeral session), explain and stop. Never choose the newest session or use
-  `--continue`/`--resume`.
+  Rex: `REX_BLOCK`). Forking a *new* reviewer from this conversation also needs a
+  readable `PI_SESSION_FILE` from a pi `bash` tool call; without it (including an
+  ephemeral session), launch with `--fork never` (section 4). Never choose the newest
+  session or use `--continue`/`--resume`.
 - Don't upgrade or restart herdr or the Rex server.
 - In the current repo, inspect remotes, `git status --short`, and full HEAD SHA.
   Resolve the current PR with `gh pr view --json number,url,title,baseRefName,headRefName,headRefOid`.
@@ -131,7 +131,9 @@ no git mutations or published comments, no recursive `review-and-plan` invocatio
   - Say explicitly when either pass finds nothing. No finding quotas or style nits.
   - End with the literal marker **REVIEW_AND_PLAN_COMPLETE** only after both passes.
 
-The fork contains the parent's private conversation; keep it local. The prompt must
+Write `prompt.md` so it works without the conversation: a long session starts the
+reviewer fresh (section 4), so scope, SHAs, intent and decisions must all be in it. A
+fork contains the parent's private conversation; keep it local. The prompt must
 ask the reviewer to print the final report **and** write it verbatim to
 `<handoff-dir>/review.md` (absolute path) with the same completion marker: herdr
 scrollback from a narrow pane is often unreadable, and Rex can drop it entirely.
@@ -146,15 +148,21 @@ bash <skill-dir>/scripts/start-review.sh \
   --context-file <handoff-dir>/context.md
 ```
 
+`--fork auto` (the default) forks this conversation only when its session file is
+under ~400 KB (~100k tokens); a longer, multi-topic session would start the reviewer
+over its context window, where compaction can fail outright. Then the reviewer starts
+fresh with only `prompt.md` and `context.md`. `--fork always` / `--fork never`
+override. The JSON's `forked` says which happened.
+
 It checks model availability before creating a pane, snapshots the **exact**
-`PI_SESSION_FILE`, opens a pane to the left without changing focus (herdr: split
+`PI_SESSION_FILE` when forking, opens a pane to the left without changing focus (herdr: split
 right, then swap; Rex: `rex split --split=left`), labels it `review-and-plan <run-id>`
 (its identity for reuse; `reviewer.json` in the run dir records it), and runs this
 wrapper command in that pane's shell:
 
 ```bash
 run-agent --profile indigo --agent pi --no-update -- "" -- \
-  --fork <run_dir>/parent.jsonl --model openai/gpt-6.2-sol \
+  [--fork <run_dir>/parent.jsonl] --model openai/gpt-6.2-sol \
   --append-system-prompt <run_dir>/context.md
 ```
 
@@ -163,7 +171,7 @@ review startup. Requires `run-agent` on PATH and its dependencies (including `yq
 It creates no workspace, worktree, or branch. It deliberately does **not** submit
 or wait: those are visible agent steps below.
 
-Save the returned JSON: `pane_id`, `parent_pane_id`, `backend`, `label`, `profile`,
+Save the returned JSON: `pane_id`, `parent_pane_id`, `backend`, `label`, `profile`, `forked`,
 `launch_status`, `run_dir`, and `prompt_file`. `launch_status: queued` only
 acknowledges the shell command, not successful startup. Use the explicit pane ID for
 all agent commands; `agent: pi` is a kind, not a unique agent name. Select existing

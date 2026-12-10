@@ -189,9 +189,10 @@ From a persistent pi session running inside herdr or Rex:
 /skill:review-and-plan
 ```
 
-Forks the exact current conversation into a pi reviewer launched through
-`run-agent --profile indigo`, using `openai/gpt-6.2-sol` in a pane to the left,
-without taking focus. The reviewer
+Starts a pi reviewer through `run-agent --profile indigo`, using
+`openai/gpt-6.2-sol` in a pane to the left, without taking focus. It forks the exact
+current conversation when that's short (under ~100k tokens), else starts fresh from the
+self-contained review prompt (`start-review.sh --fork auto|always|never`). The reviewer
 runs correctness **and** behavior-preserving concision passes on the current PR.
 The original agent waits for both, verifies each finding, then proposes fixes and
 optional simplifications for approval. Neither agent implements or publishes the

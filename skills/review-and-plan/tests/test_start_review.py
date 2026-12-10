@@ -149,6 +149,28 @@ else:
         # Submission/wait is a separate agent step, never hidden in the launcher.
         self.assertFalse(any(c[:3] == ["herdr", "agent", "prompt"] for c in calls))
 
+    def test_forks_only_a_small_conversation(self):
+        def native_args(result):
+            self.assertEqual(result.returncode, 0, result.stderr)
+            launch = [c for c in self.calls() if c[:3] == ["herdr", "pane", "run"]][-1]
+            command = shlex.split(launch[4])
+            return json.loads(result.stdout), command[command.index("--") + 3 :]
+
+        data, native = native_args(self.run_script())  # small session: auto forks
+        self.assertTrue(data["forked"])
+        self.assertIn("--fork", native)
+        # A long session would start over the reviewer's context window.
+        self.session.write_text('{"type":"message"}\n' * 30000)
+        data, native = native_args(self.run_script())
+        self.assertFalse(data["forked"])
+        self.assertNotIn("--fork", native)
+        self.assertFalse((Path(data["run_dir"]) / "parent.jsonl").exists())
+        self.assertIn("--append-system-prompt", native)
+        # --fork never needs no session at all.
+        self.env.pop("PI_SESSION_FILE")
+        data, native = native_args(self.run_script("--fork", "never"))
+        self.assertFalse(data["forked"])
+
     def use_rex(self):
         for key in ("HERDR_ENV", "HERDR_PANE_ID"):
             self.env.pop(key)
