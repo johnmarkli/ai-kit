@@ -31,10 +31,14 @@ Default guidance for working with Go (`.go`) code in this repository.
 
 ## Testing defaults
 
-- Add/update table-driven tests for behavior changes.
+- Test behavior changes that matter, minimally: table-driven cases in an existing
+  test before new tests; tests outgrowing the change are a prompt to trim duplication,
+  not a cap (tdd skill, "What Earns a Test").
 - Prefer deterministic tests; avoid time/network flakes unless explicitly integration tests.
 - Run targeted tests first, then broader package/module tests.
-- For bugfixes, include a regression test when practical.
+- For bugfixes, include a regression test when the bug is likely to recur or the
+  failure is consequential (data, security, money, PHI); otherwise verify the fix once
+  and note how in the PR.
 - use `github.com/stretchr/testify/require` instead of `github.com/stretchr/testify/assert` for test assertions
 
 ## Project hygiene

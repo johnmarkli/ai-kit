@@ -45,6 +45,10 @@ Prioritize these opportunities:
   Reusing or extending the existing unit is usually the bigger reduction.
 - **Removable machinery:** helpers or tests that exist solely to support an
   unnecessary abstraction. Remove its scaffolding only if the abstraction can go.
+- **Redundant tests:** near-duplicate tests that could be cases of one test, tests
+  that re-check what another test already covers, tests of fakes or exact message
+  wording, and fixtures heavier than the code under test. Keep the tests that guard
+  behaviour callers rely on (see `../tdd/SKILL.md`).
 - **Scope expansion:** unrelated cleanup that increases review burden without
   helping the requested behavior. Recommend deferring it rather than redesigning it.
 

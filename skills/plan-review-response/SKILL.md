@@ -79,7 +79,7 @@ The review by <pane> (<agent>, reviewing <sha>) <one-line verdict as stated>. <I
 ## 2. ...
 
 ## Tests
-<new or updated tests, their location (inside the repo's collected test paths), the cases covered, and that they use synthetic inputs only>
+<only where a test earns its place (`../tdd/SKILL.md`): prefer a case in an existing test; for low-risk rare edge cases or races, a one-off verification noted in the PR; consequential failures (data, security, money, PHI) keep the smallest lasting test. Say "none: covered by <test>" or "verified manually: <how>" when that's the answer. New tests stay inside the repo's collected test paths and use synthetic inputs only>
 
 ## Re-checks
 <anything already in the PR that must be re-validated: dry-runs, evals, generated code>
