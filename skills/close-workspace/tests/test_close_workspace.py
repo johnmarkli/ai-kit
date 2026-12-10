@@ -604,18 +604,35 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.assertTrue(other.exists())
 
     def test_rex_task_that_moved_to_a_new_branch_is_checked_on_its_current_branch(self):
-        # An earlier branch of the same ticket, squash-merged and deleted on the remote.
-        earlier = self.branch.rsplit("-", 1)[0] + "-earlier"
-        git(self.repo, "branch", earlier, "main")
-        git(self.repo, "push", "-q", "-u", "origin", earlier)
-        git(self.repo, "push", "-q", "origin", "--delete", earlier)
+        # An earlier branch of the same ticket, merged and deleted on the remote, and
+        # another ticket's whose key only starts the same.
+        key = self.branch.rsplit("-", 1)[0]
+        earlier, other = key + "-earlier", key + "1-other"
+        for b in (earlier, other):
+            git(self.repo, "branch", b, "main")
+            git(self.repo, "push", "-q", "-u", "origin", b)
+            git(self.repo, "push", "-q", "origin", "--delete", b)
         git(self.repo, "fetch", "-q", "--prune")
         self.use_rex(branch=earlier)
-        r, out = self.run_rex()
-        self.assertEqual((r.returncode, out["status"]), (0, "ready"), r.stderr)
+        r, out = self.run_rex("--execute", cwd=self.repo)
+        self.assertEqual((r.returncode, out["status"]), (0, "closed"), r.stderr)
         notes = " ".join(out["notes"])
         self.assertIn(f"recorded for branch {earlier}; the worktree is now on {self.branch}", notes)
-        self.assertIn(f"branch -D {earlier}", notes)
+        self.assertIn(f"branch {earlier} may be an earlier", notes)
+        self.assertNotIn(other, notes)
+        # The checked (current) branch is deleted; the recorded one is left alone.
+        heads = git(self.repo, "branch", "--format=%(refname:short)").split()
+        self.assertNotIn(self.branch, heads)
+        self.assertIn(earlier, heads)
+
+    def test_rex_refuses_detached_checkout(self):
+        git(self.wt, "checkout", "-q", "--detach")
+        self.use_rex()
+        r, _ = self.run_rex("--execute")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("detached HEAD", r.stderr)
+        self.assert_rex_untouched()
+        self.assertTrue(self.record.exists())
 
     def test_rex_matching_worktree_flag_is_accepted(self):
         self.use_rex()
@@ -654,8 +671,15 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.assertFalse(self.wt.exists())
         self.assertTrue(json.loads(self.record.read_text())["closing"])
         self.assertTrue(json.loads(self.record.read_text())["removed"])
-        # Re-run: checks panes again, closes the tab, drops the record.
+        # A new checkout at the removed path isn't this tab's: never removed by a re-run.
         self.cfg["rex_kill_fails"] = False
+        git(self.repo, "worktree", "add", "-q", "-b", f"{self.branch}-new", str(self.wt))
+        r, _ = self.run_rex("--execute", cwd=self.repo)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("checkout there again", r.stderr)
+        self.assertTrue(self.wt.exists())
+        git(self.repo, "worktree", "remove", str(self.wt))
+        # Re-run: checks panes again, closes the tab, drops the record.
         self.log.unlink()
         r, out = self.run_rex("--execute", cwd=self.repo)
         self.assertEqual(r.returncode, 0, r.stderr)

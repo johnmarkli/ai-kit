@@ -833,9 +833,10 @@ class AgentMuxTests(unittest.TestCase):
         self.assertIn("being closed", r.stderr)
         self.mux("unregister-session", "window:w1")
         self.mux("register-session", "session:s1", str(wt), "--window", "window:w1")
-        created = json.loads(self.mux("session-record", "window:w1").stdout)["created_at"]
+        reg = self.root / "state/ai-kit/rex-sessions/window_w1.json"
+        created = "2000-01-01T00:00:00Z"
+        reg.write_text(json.dumps({**json.loads(reg.read_text()), "created_at": created}))
         subprocess.run(["git", "-C", str(wt), "checkout", "-q", "-b", "third/branch"], check=True)
-        time.sleep(1.1)
         again = self.mux("register-session", "session:s1", str(wt), "--window", "window:w1")
         self.assertEqual(again.returncode, 0, again.stderr)
         rec = json.loads(self.mux("session-record", "window:w1").stdout)

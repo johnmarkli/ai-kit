@@ -168,6 +168,9 @@ Nothing changed. Find the worktree this tab works in and confirm it with the use
     end_rex_session
     exit 0
   fi
+  # The earlier close removed this tab's worktree; a checkout there now is someone else's.
+  [ "$(jq -r '.removed // false' <<<"$REC")" != true ] \
+    || die "an earlier close already removed $WT, but there's a checkout there again; nothing changed"
   [ -d "$WT" ] || die "recorded worktree missing: $WT"
   [ "$(git -C "$WT" rev-parse --show-toplevel 2>/dev/null)" = "$WT" ] \
     || die "recorded worktree isn't a git checkout root: $WT"
@@ -183,6 +186,9 @@ fi
 
 BRANCH="$(git -C "$WT" symbolic-ref --short -q HEAD || true)"
 case "$BRANCH" in main|master) die "worktree is on $BRANCH; refusing" ;; esac
+# Removing a detached checkout can drop commits only its HEAD reflog still reaches.
+[ "$BACKEND" != rex ] || [ -n "$BRANCH" ] \
+  || die "worktree $WT is on a detached HEAD; switch to a branch first; nothing changed"
 HEAD_SHA="$(git -C "$WT" rev-parse HEAD)"
 
 # --- local state ---
@@ -319,14 +325,14 @@ NOTES=()
 if [ "$BACKEND" = rex ] && [ "$BRANCH" != "$REC_BRANCH" ]; then
   NOTES+=("tab $WS was recorded for branch $REC_BRANCH; the worktree is now on ${BRANCH:-a detached HEAD}")
 fi
-# Earlier branches of the same ticket whose remote branch is gone (e.g. squash-merged):
-# listed, never deleted automatically.
-KEY="$(grep -oiE '[a-z]{2,}-[0-9]{2,}' <<<"$BRANCH" | head -1 || true)"
+# Possible earlier branches of the same ticket (first key in the name, a best-effort
+# hint) whose remote branch is gone. Gone isn't proof of merged: listed, never deleted.
+ticket_key() { grep -oiE '[a-z]{2,}-[0-9]{2,}' <<<"$1" | head -1 | tr '[:upper:]' '[:lower:]' || true; }
+KEY="$(ticket_key "$BRANCH")"
 if [ -n "$KEY" ]; then
   while read -r b track; do
-    [ "$b" != "$BRANCH" ] && [ "$track" = "[gone]" ] || continue
-    grep -qiF -- "$KEY" <<<"$b" || continue
-    NOTES+=("earlier $KEY branch $b: remote branch gone; delete with git -C $REPO_ROOT branch -D $b")
+    [ "$b" != "$BRANCH" ] && [ "$track" = "[gone]" ] && [ "$(ticket_key "$b")" = "$KEY" ] || continue
+    NOTES+=("branch $b may be an earlier $KEY branch (its remote branch is gone); check it before deleting")
   done < <(git -C "$REPO_ROOT" for-each-ref --format='%(refname:short) %(upstream:track)' refs/heads)
 fi
 if [ -n "$BRANCH" ]; then
