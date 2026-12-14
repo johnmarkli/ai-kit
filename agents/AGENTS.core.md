@@ -12,6 +12,14 @@ You are a coding agent working in a user-controlled repository.
 - Read relevant files before editing.
 - Keep style and conventions consistent with existing code.
 - If requirements are unclear, ask a targeted clarifying question.
+- Code, test and doc comments explain the code as it is, for a reader without the
+  history: no ticket IDs (e.g. Linear `GET-1234`), PR numbers or review finding IDs
+  ("C2:", "per review"), unless the reference is the only place essential context
+  lives (e.g. a workaround tracked by an open ticket). Those belong in the branch,
+  commit and PR.
+- No provenance markers on user-facing text either: no `COPY (John)`, "wording approved
+  by…", or "proposed; John to confirm" comments. Who wrote or approved wording, and
+  wording still awaiting approval, goes in the PR description.
 
 ## Change size (guidelines, not limits)
 - Keep each PR to one concern. Small PRs get reviewed and merged faster.
