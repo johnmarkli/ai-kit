@@ -57,9 +57,10 @@ Prefer:
 - **One happy path plus the edge cases that matter**, not every combination.
 - **One layer per rule:** test a rule where it lives (or at the boundary that
   exercises it). Don't re-check it in model, service and component tests as well.
-- **Small fixtures:** build test data with small builder/factory helpers or inline
-  minimal values. Use a captured real payload only for contract tests, trimmed to the
-  fields the code reads.
+- **Small, synthetic fixtures:** build test data with small builder/factory helpers or
+  inline minimal values. For contract tests, copy a real payload's shape (field names
+  and types, trimmed to what the code reads) with made-up values; never commit real
+  data.
 
 Don't test:
 - Exact error or log message wording (check the outcome; match a key phrase at most)

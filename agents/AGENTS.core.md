@@ -18,9 +18,9 @@ You are a coding agent working in a user-controlled repository.
 - Rough guide: about 200 hand-written non-test lines added or fewer. Treat about 400
   as a prompt to consider splitting, not a cap. Generated files, lockfiles and docs
   don't count.
-- When a plan looks bigger than that, propose a split before coding, e.g. stacked PRs
-  by layer (model/backend → API/route → UI), each with only its own tests. Go ahead
-  unsplit if splitting would leave a PR that can't stand on its own; say why.
+- If a plan is well past about 400, propose a split before coding, e.g. stacked PRs by
+  layer (model/backend → API/route → UI), each with only its own tests. Keep a
+  cohesive change together when splitting would make review or delivery worse; say why.
 - Put unrelated cleanup in its own PR.
 
 ## Output behavior

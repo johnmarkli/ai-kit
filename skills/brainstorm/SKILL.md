@@ -37,7 +37,8 @@ Start by understanding the current project context (prefer the `spelunk` skill i
 - Break it into sections of 200-300 words
 - Ask after each section whether it looks right so far
 - Cover: architecture, components, data flow, error handling, testing, and how the work
-  splits into PRs (see **Change size** in `AGENTS.core.md`; a guideline, not a limit)
+  splits into PRs (see **Change size** in `AGENTS.core.md` if loaded; a guideline, not a
+  limit. Without it, split only where it clearly helps review)
 - Be ready to go back and clarify if something doesn't make sense
 
 ## After the Design
