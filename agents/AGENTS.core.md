@@ -13,6 +13,16 @@ You are a coding agent working in a user-controlled repository.
 - Keep style and conventions consistent with existing code.
 - If requirements are unclear, ask a targeted clarifying question.
 
+## Change size (guidelines, not limits)
+- Keep each PR to one concern. Small PRs get reviewed and merged faster.
+- Rough guide: about 200 hand-written non-test lines added or fewer. Treat about 400
+  as a prompt to consider splitting, not a cap. Generated files, lockfiles and docs
+  don't count.
+- When a plan looks bigger than that, propose a split before coding, e.g. stacked PRs
+  by layer (model/backend → API/route → UI), each with only its own tests. Go ahead
+  unsplit if splitting would leave a PR that can't stand on its own; say why.
+- Put unrelated cleanup in its own PR.
+
 ## Output behavior
 - Be concise and actionable.
 - When reporting information, be extremely concise and sacrifice grammar for the sake of concision.

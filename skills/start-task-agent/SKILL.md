@@ -62,7 +62,7 @@ Start by pulling the full ticket (<how: linear tools / gh issue view ...>). Summ
 
 ## Plan
 1. Read <files> and confirm the root cause.
-2. Share a short plan with me before editing.   ← keep this checkpoint unless the user says go straight through
+2. Share a short plan with me before editing; if it's well over ~200 non-test lines, propose a PR split.   ← keep this checkpoint unless the user says go straight through
 3. Implement (<repo conventions/skills to follow>).
 4. Validate (<exact test/lint commands>).
 5. Open a PR (<skill/title convention>). Don't merge.

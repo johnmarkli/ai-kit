@@ -95,7 +95,8 @@ clear right answer is a **review point** for a human (see output).
 Use this structure:
 
 1. **Summary** (2-5 bullets): intent, and **scope**, including what it deliberately
-   doesn't cover
+   doesn't cover; size (non-test vs test lines added), noting a natural split if it's
+   well past the **Change size** guideline (non-blocking)
 2. **Blocking issues** (if any)
    - Severity, path, issue, suggested fix
 3. **Non-blocking improvements**

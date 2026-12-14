@@ -82,8 +82,11 @@ uncertain candidates as requiring investigation, not ready-to-delete findings.
 
 ## Report
 
-State the snapshot and whether local revisions were included. List only worthwhile
-suggestions, ordered by impact and confidence:
+State the snapshot and whether local revisions were included. Give the size: lines
+added in non-test code vs tests (excluding generated files, lockfiles and docs). If it's
+well past the guidelines (**Change size** in `AGENTS.core.md`, **Budget** in
+`../tdd/SKILL.md`), suggest where it could split or which tests to fold; this is advice,
+not a blocker. Then list only worthwhile suggestions, ordered by impact and confidence:
 
 - **Location:** file and function or line range.
 - **Reduction:** what to remove, shorten, or simplify.
