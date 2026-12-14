@@ -98,7 +98,8 @@ Shall I go ahead?
 
 Then stop and wait. Once the user approves, implement the plan with the repo's normal
 PR workflow. Keep the finding numbers in the commit body and the PR reply, so the
-reviewer can match each fix to its finding. Keep them out of code comments (`AGENTS.core.md`, Editing behavior).
+reviewer can match each fix to its finding. Keep review references (finding IDs, "per
+review", "the reviewer found…") out of code, test and doc comments; see `AGENTS.core.md`.
 
 ## Rules
 - Never answer prompts in the reviewer's pane, and never send it keys or text. This
