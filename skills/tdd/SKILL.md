@@ -55,6 +55,12 @@ Prefer:
 - **Cases over copies:** extend an existing test with a case (table, subtest,
   parametrize) instead of a near-duplicate test.
 - **One happy path plus the edge cases that matter**, not every combination.
+- **One layer per rule:** test a rule where it lives (or at the boundary that
+  exercises it). Don't re-check it in model, service and component tests as well.
+- **Small, synthetic fixtures:** build test data with small builder/factory helpers or
+  inline minimal values. For contract tests, copy a real payload's shape (field names
+  and types, trimmed to what the code reads) with made-up values; never commit real
+  data.
 
 Don't test:
 - Exact error or log message wording (check the outcome; match a key phrase at most)
@@ -80,11 +86,12 @@ automatically earn a permanent test.
 
 ## Budget
 
-As a rough guide, a change's tests should be **smaller than the change itself**. This is
-a prompt to look, not a cap: if the test diff is larger, check for near-duplicate tests
-to merge into cases, tests that re-check what another covers, and low-risk rare-case
-checks that a one-off verification would do. Tests that earn their place stay, even when
-they outweigh a small fix.
+As a rough guide, a change's tests should be **about half the size of its non-test code
+or less** (around a third is typical). This is a prompt to look, not a cap: if the test
+diff is larger, check for near-duplicate tests to merge into cases, tests that re-check
+what another covers (including at another layer), oversized fixtures, and low-risk
+rare-case checks that a one-off verification would do. Tests that earn their place stay,
+even when they outweigh a small fix.
 
 ## Anti-Patterns
 
@@ -92,4 +99,5 @@ they outweigh a small fix.
 - Adding test-only methods or flags to production code
 - Mocking without understanding the dependency
 - A new test per review finding or per code path
+- Re-testing the same rule at several layers
 - Fixtures more complex than the code under test
