@@ -67,9 +67,12 @@ cp -- "$CONTEXT_FILE" "$RUN_DIR/context.md"
 
 # run-agent's first -- introduces the prompt; the second introduces native flags.
 # Skip wrapper updates so startup doesn't change installed packages mid-review.
-CMD=(run-agent --profile indigo --agent pi --no-update -- "" --)
+# The reviewer context joins the profile context rather than pi's
+# --append-system-prompt, which pi repeats in the resume command it reports and Rex
+# then refuses to resume (flags_differ); --model and --fork aren't repeated.
+CMD=(run-agent --profile indigo --agent pi --no-update --append-context "$RUN_DIR/context.md" -- "" --)
 [[ "$FORK" = never ]] || CMD+=(--fork "$RUN_DIR/parent.jsonl")
-CMD+=(--model openai/gpt-6.2-sol --append-system-prompt "$RUN_DIR/context.md")
+CMD+=(--model openai/gpt-6.2-sol)
 # The pane label is the reviewer's identity for reuse (find-reviewer.sh): it survives
 # restarts inside the pane and disappears with it. It links back to this run dir,
 # whose reviewer.json records pane, backend, workspace and cwd (Rex doesn't report a

@@ -127,8 +127,12 @@ else:
         self.assertEqual(snapshot.read_bytes(), self.session.read_bytes())
         self.assertNotIn("--continue", native)
         self.assertNotIn("--session", native)
-        context = Path(native[native.index("--append-system-prompt") + 1])
+        # The context goes into run-agent's profile context, not a pi flag that Rex
+        # won't resume.
+        wrapper = command[: command.index("--")]
+        context = Path(wrapper[wrapper.index("--append-context") + 1])
         self.assertEqual(context.read_text(), self.context.read_text())
+        self.assertNotIn("--append-system-prompt", native)
         self.assertEqual(data["pane_id"], "w1:p2")
         self.assertEqual(data["parent_pane_id"], "w1:p1")
         # Labelled for reuse by find-reviewer.sh, linking back to this run dir.
@@ -165,7 +169,6 @@ else:
         self.assertFalse(data["forked"])
         self.assertNotIn("--fork", native)
         self.assertFalse((Path(data["run_dir"]) / "parent.jsonl").exists())
-        self.assertIn("--append-system-prompt", native)
         # --fork never needs no session at all.
         self.env.pop("PI_SESSION_FILE")
         data, native = native_args(self.run_script("--fork", "never"))
