@@ -138,7 +138,7 @@ pane_jobs() {
       # The live pi the title owner leads (the owner itself, or e.g. run-agent'"'"'s child).
       # A stale title (pi exited) leaves none, and then nothing is exempt.
       pi = ""
-      if (anchor != "") { if (anchor in desc) pi = anchor }
+      if (anchor != "") { if (anchor == root || (anchor in desc)) pi = anchor }  # pi may be the root
       else if (owner == root || (owner in desc)) {  # launch wrappers are the pane'"'"'s root
         if (name[owner] == "pi") pi = owner
         else for (p in desc) if (name[p] == "pi" && under(p, owner)) { pi = p; break }
