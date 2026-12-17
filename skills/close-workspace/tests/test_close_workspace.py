@@ -472,17 +472,16 @@ class CloseWorkspaceTests(unittest.TestCase):
         lsof.chmod(0o755)
 
     def use_tab_only(self, peer_procs, peer_root=200):
-        # An ad hoc tab (no record): the caller's pane runs pi 102; the peer pane's pi is
-        # 203 under run-agent, in the main checkout.
+        # An ad hoc tab (no record): the caller's pane runs pi (this test process, which
+        # runs the script); the peer pane's pi is 203 under run-agent, in the main checkout.
         if "REX_BLOCK" not in self.env:
             self.use_rex(record=False)
         self.cfg["rex_pane_roots"] = {"block:self": 100, "block:peer": peer_root}
-        # The caller's title owner is its pane's root, as for a launch wrapper.
         self.cfg["rex_owners"] = {"block:self": 100, "block:peer": 203}
         self.cfg["rex_pane_cwds"] = {"block:peer": str(self.repo)}
         self.cfg["rex_resume"] = {"block:peer": "s-123"}
         self.cfg["rex_windows"]["session:s9"] = ["window:t1"]  # its session's last tab
-        procs = {100: (1, "login"), 101: (100, "-zsh"), 102: (101, "pi"),
+        procs = {100: (1, "login"), 101: (100, "-zsh"), os.getpid(): (101, "pi"),
                  200: (1, "login"), 201: (200, "-zsh"),
                  202: (201, "bash /home/u/.local/bin/run-agent --profile x"),
                  203: (202, "pi"), 204: (203, "node mcp-server.js"),
@@ -494,7 +493,8 @@ class CloseWorkspaceTests(unittest.TestCase):
                       "    [print(p, pp, c) for p, (pp, c) in procs.items()]\n"
                       "elif '-p' in args and int(args[args.index('-p') + 1]) in procs:\n"
                       "    pp, c = procs[int(args[args.index('-p') + 1])]\n"
-                      "    print('S' if args[args.index('-o') + 1] == 'stat=' else c)\n"
+                      "    o = args[args.index('-o') + 1]\n"
+                      "    print('S' if o == 'stat=' else pp if o == 'ppid=' else c)\n"
                       "else:\n    os.execv('/bin/ps', ['ps', *args])\n")
         ps.chmod(0o755)
 
@@ -529,19 +529,21 @@ class CloseWorkspaceTests(unittest.TestCase):
             ({205: (201, "bash ./long-job.sh")}, 200, {}, "runs process 205 bash"),  # a shell job
             ({205: (201, "pi")}, 200, {}, "runs process 205 pi"),  # only the pane's own pi is exempt
             ({}, 999, {}, "process 999 isn't running here"),
-            # The caller's pane skips the idle check; a stale title naming its shell
-            # exempts nothing.
-            ({105: (101, "sleep 600")}, 200, {"block:self": 101}, "runs process 105 sleep"),
-            # ...nor one naming a wrapper that outlived pi and runs something else.
-            ({103: (101, "bash -c pi; close"), 104: (103, "sleep 600")}, 200, {"block:self": 103},
-             "runs process 104 sleep"),
+            # A stale title naming a wrapper that outlived pi exempts nothing.
+            ({205: (200, "bash -c pi; close"), 206: (205, "sleep 600")}, 200, {"block:peer": 205},
+             "runs process 206 sleep"),
+            # The caller's pane skips the idle check and ignores its title: only the pi
+            # running the script is exempt, not a job or another pi beside it.
+            ({105: (101, "sleep 600"), 106: (100, "bash -c pi"), 107: (106, "pi")}, 200,
+             {"block:self": 106}, "runs process 105 sleep|runs process 107 pi"),
         ):
             with self.subTest(blocker=blocker):
                 self.use_tab_only(procs, peer_root=root)
                 self.cfg["rex_owners"].update(owners)
                 r, out = self.run_rex("--tab-only", "--execute", cwd=self.repo)
                 self.assertEqual(r.returncode, 3, r.stderr)
-                self.assertIn(blocker, " ".join(out["blockers"]))
+                for b in blocker.split("|"):
+                    self.assertIn(b, " ".join(out["blockers"]))
                 self.assert_rex_untouched()
 
     def test_rex_anything_else_working_in_the_worktree_blocks(self):

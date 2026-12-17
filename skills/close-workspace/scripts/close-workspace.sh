@@ -120,10 +120,13 @@ end_rex_session() {
 # runs under them still counts).
 # Jobs whose parent shell already exited have left the pane's tree and aren't seen;
 # they survive the close.
+# The caller's own pane is checked from this process instead of its title (which a
+# wrapper can keep after pi exits): the pi that runs this script, or this script.
 # Prints "pid program" for each such process under pane root $1 with terminal-title owner $2 (may be
-# empty), from `ps -A -o pid=,ppid=,args=` on stdin; exits 2 if $1 isn't running.
+# empty), from `ps -A -o pid=,ppid=,args=` on stdin; exits 2 if $1 isn't running. With
+# $3 (the caller's pane), that process is the pane's pi instead.
 pane_jobs() {
-  awk -v root="$1" -v owner="$2" '
+  awk -v root="$1" -v owner="$2" -v anchor="${3:-}" '
     function under(p, a,   n) { n = 0; while ((p in pp) && n++ < 1000) { if (p == a) return 1; if (p == root) return 0; p = pp[p] } return 0 }
     { pid = $1; pp[pid] = $2; exe = $3; sub(/^-/, "", exe); sub(/.*\//, "", exe)
       line = $0; sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]*/, "", line)
@@ -135,7 +138,8 @@ pane_jobs() {
       # The live pi the title owner leads (the owner itself, or e.g. run-agent'"'"'s child).
       # A stale title (pi exited) leaves none, and then nothing is exempt.
       pi = ""
-      if (owner == root || (owner in desc)) {  # launch wrappers are the pane'"'"'s root
+      if (anchor != "") { if (anchor in desc) pi = anchor }
+      else if (owner == root || (owner in desc)) {  # launch wrappers are the pane'"'"'s root
         if (name[owner] == "pi") pi = owner
         else for (p in desc) if (name[p] == "pi" && under(p, owner)) { pi = p; break }
       }
@@ -154,6 +158,15 @@ close_tab_only() {
   check_panes  # sets $panes: one listing for both checks
   local ps_all pane info root cwd owner jobs job cmd qcwd top state ab n seen="" rc
   ps_all="$(ps -A -o pid=,ppid=,args=)" || die "listing processes failed"
+  # This script's pi (nearest ancestor named pi), else this script; see pane_jobs.
+  local p=$$ n=0 a CALLER=$$
+  while [ "$p" -gt 1 ] && [ $((n += 1)) -lt 100 ]; do
+    a="$(ps -o args= -p "$p" 2>/dev/null)" || break
+    a="${a%% *}"; a="${a#-}"
+    if [ "${a##*/}" = pi ]; then CALLER=$p; break; fi
+    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')" || break
+    [ -n "$p" ] || break
+  done
   for pane in $(jq -r '.[].pane_id' <<<"$panes"); do
     if ! info="$(rex block call -s "$tab_session" -b "$pane" process 2>/dev/null)" ||
        ! root="$(jq -er '.child.pid' <<<"$info")"; then
@@ -162,7 +175,7 @@ close_tab_only() {
     cwd="$(jq -r '.foreground.cwd // .child.cwd // ""' <<<"$info")"
     owner="$(rex do -s "$pane" -b "$pane" com.superlogical.terminal.title --json 2>/dev/null |
       jq -r 'if (.title // "" | startswith("π")) then (.owner.pid // "") else "" end' 2>/dev/null)" || owner=""
-    rc=0; jobs="$(pane_jobs "$root" "$owner" <<<"$ps_all")" || rc=$?
+    rc=0; jobs="$(pane_jobs "$root" "$owner" "$([ "$pane" != "$SELF" ] || echo "$CALLER")" <<<"$ps_all")" || rc=$?
     if [ "$rc" != 0 ]; then block "pane $pane: its process $root isn't running here; can't check it"; continue; fi
     while IFS= read -r job; do
       [ -z "$job" ] || block "pane $pane runs process $job, which would end with the tab; stop it first"
