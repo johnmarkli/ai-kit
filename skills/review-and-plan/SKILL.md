@@ -161,10 +161,16 @@ right, then swap; Rex: `rex split --split=left`), labels it `review-and-plan <ru
 wrapper command in that pane's shell:
 
 ```bash
-run-agent --profile indigo --agent pi --no-update -- "" -- \
-  [--fork <run_dir>/parent.jsonl] --model openai/gpt-6.2-sol \
-  --append-system-prompt <run_dir>/context.md
+run-agent --profile indigo --agent pi --no-update \
+  --append-context <run_dir>/context.md -- "" -- \
+  [--fork <run_dir>/parent.jsonl] --model openai/gpt-6.2-sol
 ```
+
+`context.md` joins the profile context, which the `run-agent-context` pi extension
+keeps in the session (by ID; the text stays in `~/.local/state/run-agent/`), so a
+reviewer that Rex resumes after a restart keeps its role. Without the extension
+(`scripts/install.sh` links it), run-agent falls back to the flag and Rex won't resume it.
+pi's own `--append-system-prompt` would stop Rex from resuming it at all.
 
 The wrapper loads the indigo profile; `--no-update` avoids changing packages during
 review startup. Requires `run-agent` on PATH and its dependencies (including `yq`).

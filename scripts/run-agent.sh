@@ -12,6 +12,9 @@ fi
 #   ./scripts/run-agent.sh --agent claude --list-profiles
 #   ./scripts/run-agent.sh --agent omp --profile ts -- "review this diff"
 #
+# Add a task-specific file to the profile context (resumes with it, like the profile):
+#   ./scripts/run-agent.sh --profile indigo --append-context /tmp/run/context.md -- ""
+#
 # Pass-through flags to underlying agent:
 #   ./scripts/run-agent.sh --agent pi --profile go -- "help" -- --model openai/gpt-4o --print
 #
@@ -24,6 +27,7 @@ DRY_RUN="false"
 NO_UPDATE="${RUN_AGENT_NO_UPDATE:-}"
 LIST_PROFILES="false"
 EMIT_CONTEXT=""
+EXTRA_CONTEXT=()
 PROFILE=""
 AGENT_ARGS=()
 PROFILE_FILES=()
@@ -65,7 +69,7 @@ _set_remove() {
 }
 
 usage() {
-  echo "Usage: $(basename "$0") [--agent <pi|claude|omp>] [--profile <name>] [--list-profiles] [--dry-run] [--no-update] [-- <prompt> [-- <agent flags...>]]" >&2
+  echo "Usage: $(basename "$0") [--agent <pi|claude|omp>] [--profile <name>] [--list-profiles] [--dry-run] [--no-update] [--append-context <file>]... [-- <prompt> [-- <agent flags...>]]" >&2
 }
 
 require_value() {
@@ -260,6 +264,12 @@ while [[ $# -gt 0 ]]; do
       DRY_RUN="true"
       shift
       ;;
+    --append-context)
+      require_value "$1" "${2-}"
+      [[ -f "$2" && -r "$2" ]] || { echo "Context file not readable: $2" >&2; exit 1; }
+      EXTRA_CONTEXT+=("$2")
+      shift 2
+      ;;
     --no-update)
       NO_UPDATE="1"
       shift
@@ -363,6 +373,11 @@ trap 'rm -f "$CTX_FILE"' EXIT
   for rel in "${RESOLVED_FILES[@]}"; do
     echo "## Source: $rel"
     cat "$ROOT_DIR/$rel"
+    echo
+  done
+  for f in ${EXTRA_CONTEXT[@]+"${EXTRA_CONTEXT[@]}"}; do
+    echo "## Source: $f"
+    cat < "$f"  # not `cat "$f"`: a file named "-" would read stdin
     echo
   done
 } > "$CTX_FILE"

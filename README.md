@@ -163,7 +163,13 @@ If you want pass-through flags without a prompt, provide an empty prompt before 
 ```
 
 Precedence note:
-- The wrapper always injects `--append-system-prompt` with composed context.
+- The wrapper always injects the composed context (for pi with the extension, by ID; see above).
+- `--append-context <file>` (repeatable) adds a task-specific file to that context.
+  With pi and the extension it travels by ID and survives a resume; prefer it over
+  passing pi `--append-system-prompt` yourself. Without the extension pi gets the flag
+  (not resumable), and claude/omp get the text in argv. The pi copy stays in
+  `~/.local/state/run-agent/` after the source file is gone; deleting it means a resumed
+  session comes back without that context.
 - Your pass-through flags are appended after that.
 - If you pass conflicting flags, the underlying CLI's own argument resolution rules apply.
 
