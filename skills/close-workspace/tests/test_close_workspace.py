@@ -101,7 +101,12 @@ FAKE += r"""elif name == 'rex':
         root = cfg.get('rex_pane_roots', {}).get(argv[argv.index('-b') + 1])
         if root is None:
             sys.exit(1)
-        print(json.dumps({'child': {'pid': root, 'name': 'login'}}))
+        cwd = cfg.get('rex_pane_cwds', {}).get(argv[argv.index('-b') + 1], '')
+        print(json.dumps({'child': {'pid': root, 'name': 'login'}, 'foreground': {'cwd': cwd}}))
+    elif a[:3] == ['block', 'call', 'program_resume_records']:
+        sid = cfg.get('rex_resume', {}).get(argv[argv.index('-b') + 1])
+        print(json.dumps({'records': [{'chosen': True, 'trusted': True,
+                                       'command': ['pi', '--session', sid]}] if sid else []}))
     elif a[:1] == ['kill'] or a[:2] == ['window', 'close']:
         if cfg.get('rex_kill_fails'):
             sys.exit(1)
@@ -464,6 +469,52 @@ class CloseWorkspaceTests(unittest.TestCase):
                         f"for pid, ppid, cmd, cwd in {procs!r}:\n"
                         "    print(f'p{pid}\\nR{ppid}\\nc{cmd}\\nfcwd\\nn{cwd}')\n")
         lsof.chmod(0o755)
+
+    def use_tab_only(self, peer_procs):
+        # An ad hoc tab (no record) whose peer pane works in the main checkout.
+        self.use_rex(record=False)
+        self.cfg["rex_pane_roots"] = {"block:self": 100, "block:peer": 200}
+        self.cfg["rex_pane_cwds"] = {"block:peer": str(self.repo)}
+        self.cfg["rex_resume"] = {"block:peer": "s-123"}
+        self.cfg["rex_windows"]["session:s9"] = ["window:t1"]  # its session's last tab
+        procs = [[100, 1, "login"], [101, 100, "-zsh"], [200, 1, "login"], [201, 200, "-zsh"],
+                 *peer_procs]
+        ps = self.bin / "ps"  # only the process table is faked
+        ps.write_text("#!/usr/bin/env python3\nimport os, sys\n"
+                      "if sys.argv[1:] != ['-A', '-o', 'pid=,ppid=,args=']:\n"
+                      "    os.execv('/bin/ps', ['ps', *sys.argv[1:]])\n"
+                      f"for pid, ppid, cmd in {procs!r}:\n    print(pid, ppid, cmd)\n")
+        ps.chmod(0o755)
+
+    def test_rex_tab_only_closes_just_the_tab(self):
+        # pi's children (MCP servers) and the shell -> run-agent -> pi chain don't block.
+        self.use_tab_only([[202, 201, "bash /home/u/.local/bin/run-agent --profile x"],
+                           [203, 202, "pi"], [204, 203, "node mcp-server.js"]])
+        # A recorded tab goes through the normal close, which removes its worktree.
+        self.record.write_text(json.dumps({"session_id": "session:s9", "window_id": "window:t1",
+                                           "worktree": os.path.realpath(self.wt), "branch": self.branch}))
+        r, _ = self.run_rex("--tab-only", "--execute", cwd=self.repo)
+        self.assertIn("has a recorded worktree", r.stderr)
+        self.assert_rex_untouched()
+        self.record.unlink()
+        refs = git(self.repo, "for-each-ref")
+        r, out = self.run_rex("--tab-only", "--execute", cwd=self.repo)
+        self.assertEqual((r.returncode, out["status"]), (0, "closed"), r.stderr)
+        self.assertEqual(self.rex_calls()[-1], ["rex", "window", "close", "-s", "session:s9", "window:t1"])
+        # No git changes: worktree, branches and refs as they were.
+        self.assertTrue(self.wt.exists())
+        self.assertEqual(git(self.repo, "for-each-ref"), refs)
+        notes = " ".join(out["notes"])
+        self.assertIn(f"{os.path.realpath(self.repo)} (left as is): main", notes)
+        self.assertIn("pi --session s-123", notes)
+        self.assertIn("session stays open", notes)
+
+    def test_rex_tab_only_blocks_on_a_job_in_a_pane_shell(self):
+        self.use_tab_only([[202, 201, "npm run dev"]])
+        r, out = self.run_rex("--tab-only", "--execute", cwd=self.repo)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("runs 202 npm run dev", " ".join(out["blockers"]))
+        self.assert_rex_untouched()
 
     def test_rex_anything_else_working_in_the_worktree_blocks(self):
         # Tab records can't see an agent in a moved tab or a dev server; the OS can.

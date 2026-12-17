@@ -1,6 +1,6 @@
 ---
 name: close-workspace
-description: Check a herdr worktree workspace or Rex task tab for outstanding work (uncommitted or unpushed changes, stashes, open PR with failing/pending CI or unresolved threads, busy agents, unfinished plans, open ticket) and stop if any; otherwise remove the worktree and local branch, then close the herdr workspace / Rex tab (never a Rex session). Use when the user says "close this workspace", "close this tab", "clean up this workspace", "wrap up GET-1234", "we're done here", or asks to close off finished task workspaces. Requires herdr (HERDR_ENV=1) or Rex (REX_BLOCK).
+description: Check a herdr worktree workspace or Rex task tab (or, with --tab-only, an ad hoc Rex tab) for outstanding work (uncommitted or unpushed changes, stashes, open PR with failing/pending CI or unresolved threads, busy agents, unfinished plans, open ticket) and stop if any; otherwise remove the worktree and local branch, then close the herdr workspace / Rex tab (never a Rex session). Use when the user says "close this workspace", "close this tab", "clean up this workspace", "wrap up GET-1234", "we're done here", or asks to close off finished task workspaces. Requires herdr (HERDR_ENV=1) or Rex (REX_BLOCK).
 ---
 
 # Close Workspace
@@ -28,12 +28,19 @@ file. Your job is the judgment checks the script can't see, and the report.
   inside that tab. Show the user the tab, worktree and branch; only after they confirm
   the pair, run the printed `bash "$MUX" register-session <session> <worktree> --window
   <tab>` and re-run the checks. Never guess a worktree for a tab you aren't running in.
+- **Rex, ad hoc tab** (no task worktree of its own, e.g. an investigation in the main
+  checkout): once the user confirms, use `--tab-only`. It closes only the tab: no
+  worktree removal, branch deletion, fetch or record changes, and never the session.
+  It blocks on panes that aren't idle pi and on jobs left in a pane's shell (pi's own
+  children end with it). `notes` give the state of each checkout the panes work in (it
+  may be other tabs' work, so it's never a blocker) and the command to resume each pi
+  conversation; mention both. A recorded tab is refused: close it normally.
 - A tab closed by hand leaves its record behind (harmless); remove it with
   `bash "$MUX" unregister-session window:…` if the user wants it tidied.
 - **Rex** can't see what a non-pi pane is running, so any other pane that isn't pi with
   an empty editor (plain shells included) blocks; the user closes those first.
-- Only linked-worktree workspaces. The script refuses the main checkout and
-  `main`/`master`; don't work around that.
+- Without `--tab-only`, only linked-worktree workspaces: the script refuses the main
+  checkout and `main`/`master`; don't work around that (an ad hoc tab uses `--tab-only`).
 
 ## 1. Mechanical checks (read-only)
 ```bash
@@ -79,6 +86,9 @@ Treat each as a blocker when it applies:
   Don't change ticket state unless asked.
 - **Follow-ups:** deferred items from the review plan or PR "Notes" that have no ticket
   yet.
+- **`--tab-only`:** an open ticket isn't outstanding by itself (an investigation hands
+  off to tickets); what matters is that the tab's outcome is recorded somewhere (ticket,
+  PR, notes) and the conversation has nothing unfinished.
 
 ## 3. Decide
 - **Anything outstanding:** stop. Report the list (script blockers + judgment items),
