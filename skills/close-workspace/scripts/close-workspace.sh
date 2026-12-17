@@ -114,36 +114,37 @@ end_rex_session() {
 # Rex, --tab-only: an ad hoc tab has no worktree of its own (its checkout may be shared
 # with other tabs), so nothing on disk is attributed to it or changed, and records are
 # never touched. It blocks on what closing the tab would end: a pane that isn't idle pi
-# (check_panes), or any process under a pane other than its pi (the terminal title's
-# owner, as agent-mux detects it), pi's own children, the shells leading to it, and
-# bare shells (no script or command: e.g. zsh's prompt worker; what runs under them
-# still counts).
+# (check_panes), or any process under a pane other than its live pi (found from the
+# terminal title's owner, as agent-mux detects it), pi's own children, the processes
+# leading to it, and bare shells (no script or command: e.g. zsh's prompt worker; what
+# runs under them still counts).
 # Jobs whose parent shell already exited have left the pane's tree and aren't seen;
 # they survive the close.
-# Prints "pid program" for each such process under pane root $1 with pi $2 (may be
+# Prints "pid program" for each such process under pane root $1 with terminal-title owner $2 (may be
 # empty), from `ps -A -o pid=,ppid=,args=` on stdin; exits 2 if $1 isn't running.
 pane_jobs() {
   awk -v root="$1" -v owner="$2" '
+    function under(p, a,   n) { n = 0; while ((p in pp) && n++ < 1000) { if (p == a) return 1; if (p == root) return 0; p = pp[p] } return 0 }
     { pid = $1; pp[pid] = $2; exe = $3; sub(/^-/, "", exe); sub(/.*\//, "", exe)
       line = $0; sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]*/, "", line)
       bare[pid] = line ~ /^-?([^ ]*\/)?(zsh|bash|fish|sh|dash|ksh|tcsh)( --?[A-Za-z][A-Za-z-]*)*[ \t]*$/
       name[pid] = ($3 ~ /^<defunct>/) ? "<defunct>" : exe }
     END {
       if (!(root in pp)) exit 2
-      ok[root] = 1
-      # A stale title can name a shell (or a zombie) after pi exited: no pi then.
-      if (owner != "" && (owner in pp) && !bare[owner] && name[owner] != "<defunct>") {
-        path = ""; p = owner; n = 0
-        while ((p in pp) && p != root && n++ < 1000) { path = path " " p; p = pp[p] }
-        if (p == root) { k = split(path, q, " "); for (i = 1; i <= k; i++) ok[q[i]] = 1; mine[owner] = 1 }
+      do { c = 0; for (p in pp) if (!(p in desc) && (pp[p] == root || (pp[p] in desc))) { desc[p] = 1; c++ } } while (c > 0)
+      # The live pi the title owner leads (the owner itself, or e.g. run-agent'"'"'s child).
+      # A stale title (pi exited) leaves none, and then nothing is exempt.
+      pi = ""
+      if (owner == root || (owner in desc)) {  # launch wrappers are the pane'"'"'s root
+        if (name[owner] == "pi") pi = owner
+        else for (p in desc) if (name[p] == "pi" && under(p, owner)) { pi = p; break }
       }
-      do {
-        c = 0
-        for (p in pp) if (!(p in desc) && (pp[p] == root || (pp[p] in desc))) {
-          desc[p] = 1; c++
-          if (pp[p] in mine) mine[p] = 1
-        }
-      } while (c > 0)
+      ok[root] = 1
+      if (pi != "") {
+        p = pi; n = 0; while (p != root && n++ < 1000) { ok[p] = 1; p = pp[p] }
+        mine[pi] = 1
+        do { c = 0; for (p in desc) if (!(p in mine) && (pp[p] in mine)) { mine[p] = 1; c++ } } while (c > 0)
+      }
       for (p in desc) if (!(p in ok) && !(p in mine) && !bare[p] && name[p] != "<defunct>") print p " " name[p]
     }'
 }

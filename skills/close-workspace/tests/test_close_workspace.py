@@ -477,7 +477,8 @@ class CloseWorkspaceTests(unittest.TestCase):
         if "REX_BLOCK" not in self.env:
             self.use_rex(record=False)
         self.cfg["rex_pane_roots"] = {"block:self": 100, "block:peer": peer_root}
-        self.cfg["rex_owners"] = {"block:self": 102, "block:peer": 203}
+        # The caller's title owner is its pane's root, as for a launch wrapper.
+        self.cfg["rex_owners"] = {"block:self": 100, "block:peer": 203}
         self.cfg["rex_pane_cwds"] = {"block:peer": str(self.repo)}
         self.cfg["rex_resume"] = {"block:peer": "s-123"}
         self.cfg["rex_windows"]["session:s9"] = ["window:t1"]  # its session's last tab
@@ -531,6 +532,9 @@ class CloseWorkspaceTests(unittest.TestCase):
             # The caller's pane skips the idle check; a stale title naming its shell
             # exempts nothing.
             ({105: (101, "sleep 600")}, 200, {"block:self": 101}, "runs process 105 sleep"),
+            # ...nor one naming a wrapper that outlived pi and runs something else.
+            ({103: (101, "bash -c pi; close"), 104: (103, "sleep 600")}, 200, {"block:self": 103},
+             "runs process 104 sleep"),
         ):
             with self.subTest(blocker=blocker):
                 self.use_tab_only(procs, peer_root=root)
