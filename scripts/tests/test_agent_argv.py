@@ -32,17 +32,18 @@ class AgentArgvTests(unittest.TestCase):
             text=True, capture_output=True, check=False, env=env,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.stdout = r.stdout
         return next(
             line for line in r.stdout.splitlines() if line.startswith("[dry-run] command:")
         )
 
-    def pi_command(self, with_extension, *agent_flags):
+    def pi_command(self, with_extension, *agent_flags, extra=()):
         agent_dir = Path(tempfile.mkdtemp(dir=self.root))
         (agent_dir / "extensions").mkdir()
         if with_extension:
             (agent_dir / "extensions/run-agent-context.ts").write_text("")
         env = dict(os.environ, PI_CODING_AGENT_DIR=str(agent_dir))
-        args = ["--agent", "pi", "--profile", "indigo", "--", "hi"]
+        args = ["--agent", "pi", "--profile", "indigo", *extra, "--", "hi"]
         if agent_flags:
             args += ["--", *agent_flags]
         return self.dry_run_command(*args, env=env)
@@ -52,29 +53,16 @@ class AgentArgvTests(unittest.TestCase):
         self.assertNotIn("AGENTS Core", command)
 
     def test_pi_with_extension_gets_context_id(self):
-        command = self.pi_command(True)
+        # --append-context files join the profile context, so they travel by ID too.
+        extra = self.root / "extra.md"
+        extra.write_text("REVIEWER-ROLE-CANARY\n")
+        command = self.pi_command(True, extra=("--append-context", str(extra)))
         self.assertRegex(command, r"RUN_AGENT_CONTEXT_ID=[0-9a-f]{16} pi\b")
         # pi repeats --append-system-prompt in its resume report, which Rex won't trust.
         self.assertNotIn("--append-system-prompt", command)
         self.assert_no_profile_text(command)
-
-    def test_appended_context_joins_the_profile_context(self):
-        extra = self.root / "extra.md"
-        extra.write_text("REVIEWER-ROLE-CANARY\n")
-        agent_dir = Path(tempfile.mkdtemp(dir=self.root))
-        (agent_dir / "extensions").mkdir()
-        (agent_dir / "extensions/run-agent-context.ts").write_text("")
-        r = subprocess.run(
-            ["bash", str(RUN_AGENT), "--dry-run", "--agent", "pi", "--profile", "indigo",
-             "--append-context", str(extra), "--", "hi"],
-            text=True, capture_output=True, check=False,
-            env=dict(os.environ, PI_CODING_AGENT_DIR=str(agent_dir)),
-        )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("REVIEWER-ROLE-CANARY", r.stdout)  # in the composed context
-        command = next(l for l in r.stdout.splitlines() if l.startswith("[dry-run] command:"))
-        self.assertRegex(command, r"RUN_AGENT_CONTEXT_ID=[0-9a-f]{16} pi\b")
         self.assertNotIn("REVIEWER-ROLE-CANARY", command)
+        self.assertIn("REVIEWER-ROLE-CANARY", self.stdout)  # in the composed context
 
     def test_pi_without_extension_gets_temp_file_by_path(self):
         command = self.pi_command(False)

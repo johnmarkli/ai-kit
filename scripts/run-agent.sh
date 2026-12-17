@@ -377,7 +377,7 @@ trap 'rm -f "$CTX_FILE"' EXIT
   done
   for f in ${EXTRA_CONTEXT[@]+"${EXTRA_CONTEXT[@]}"}; do
     echo "## Source: $f"
-    cat "$f"
+    cat < "$f"  # not `cat "$f"`: a file named "-" would read stdin
     echo
   done
 } > "$CTX_FILE"
