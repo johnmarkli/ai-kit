@@ -772,6 +772,8 @@ case "$sub" in
           rm -f "$f"
         done ;;
       session-record)
+        # Exit 3 only when there's no record at all; other failures mean "can't tell".
+        [[ -e "$reg" || -L "$reg" ]] || { echo "agent-mux: no recorded worktree for $win" >&2; exit 3; }
         [[ -r "$reg" ]] || die "no recorded worktree for $win"
         jq -ec --arg w "$win" 'select(.window_id == $w)' "$reg" || die "no recorded worktree for $win" ;;
       unregister-session) rm -f "$reg" ;;

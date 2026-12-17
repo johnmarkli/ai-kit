@@ -112,47 +112,68 @@ end_rex_session() {
 }
 
 # Rex, --tab-only: an ad hoc tab has no worktree of its own (its checkout may be shared
-# with other tabs), so nothing on disk is attributed to it or changed. It blocks on what
-# closing the tab would end: a pane that isn't idle pi (check_panes), or a job left in a
-# pane's shell. pi's own children (MCP servers, tool shells) end with pi either way.
-# Prints the processes under pane root $1 (from `ps -A -o pid=,ppid=,args=` on stdin)
-# other than shells, run-agent and pi's subtree.
+# with other tabs), so nothing on disk is attributed to it or changed, and records are
+# never touched. It blocks on what closing the tab would end: a pane that isn't idle pi
+# (check_panes), or any process under a pane other than its pi (the terminal title's
+# owner, as agent-mux detects it), pi's own children, the shells leading to it, and
+# bare shells (no script or command: e.g. zsh's prompt worker; what runs under them
+# still counts).
+# Jobs whose parent shell already exited have left the pane's tree and aren't seen;
+# they survive the close.
+# Prints "pid program" for each such process under pane root $1 with pi $2 (may be
+# empty), from `ps -A -o pid=,ppid=,args=` on stdin; exits 2 if $1 isn't running.
 pane_jobs() {
-  awk -v root="$1" '{ pid = $1; ppid[pid] = $2; $1 = $2 = ""; sub(/^ +/, ""); cmd[pid] = $0 }
+  awk -v root="$1" -v owner="$2" '
+    { pid = $1; pp[pid] = $2; exe = $3; sub(/^-/, "", exe); sub(/.*\//, "", exe)
+      line = $0; sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]*/, "", line)
+      bare[pid] = line ~ /^-?([^ ]*\/)?(zsh|bash|fish|sh|dash|ksh|tcsh)( --?[A-Za-z][A-Za-z-]*)*[ \t]*$/
+      name[pid] = ($3 ~ /^<defunct>/) ? "<defunct>" : exe }
     END {
-      keep[root] = 1
+      if (!(root in pp)) exit 2
+      ok[root] = 1
+      if (owner != "" && (owner in pp)) {
+        path = ""; p = owner; n = 0
+        while ((p in pp) && p != root && n++ < 1000) { path = path " " p; p = pp[p] }
+        if (p == root) { k = split(path, q, " "); for (i = 1; i <= k; i++) ok[q[i]] = 1; mine[owner] = 1 }
+      }
       do {
-        n = 0
-        for (p in ppid) if (!(p in seen) && (ppid[p] in keep)) {
-          seen[p] = 1; n++
-          split(cmd[p], a, " "); exe = a[1]; sub(/^-/, "", exe); sub(/.*\//, "", exe)
-          if (exe == "pi") continue
-          keep[p] = 1
-          if (exe !~ /^(login|zsh|bash|sh|fish|<defunct>)$/) print p " " substr(cmd[p], 1, 100)
+        c = 0
+        for (p in pp) if (!(p in desc) && (pp[p] == root || (pp[p] in desc))) {
+          desc[p] = 1; c++
+          if (pp[p] in mine) mine[p] = 1
         }
-      } while (n > 0)
+      } while (c > 0)
+      for (p in desc) if (!(p in ok) && !(p in mine) && !bare[p] && name[p] != "<defunct>") print p " " name[p]
     }'
 }
 
 close_tab_only() {
   WT="" BRANCH="" HEAD_SHA="" PR_JSON=null ACTIONS=("$CLOSE_ACTION") NOTES=()
-  check_panes
-  local ps_all panes pane cwd root job cmd top state ab seen=""
-  ps_all="$(ps -A -o pid=,ppid=,args=)"
-  panes="$(bash "$MUX" panes "$WS" | jq -r '.[].pane_id')" || die "listing panes failed"
-  while IFS= read -r pane; do
-    [ -n "$pane" ] || continue
-    # Rex's pane list has no cwd; the pane's process has (its foreground program's).
-    IFS=$'\t' read -r root cwd < <(rex block call -s "$tab_session" -b "$pane" process 2>/dev/null |
-      jq -r '"\(.child.pid // "")\t\(.foreground.cwd // .child.cwd // "")"') || true
-    if [ -z "${root:-}" ]; then block "pane $pane: can't see what it runs"; continue; fi
+  check_panes  # sets $panes: one listing for both checks
+  local ps_all pane info root cwd owner jobs job cmd qcwd top state ab seen="" rc
+  ps_all="$(ps -A -o pid=,ppid=,args=)" || die "listing processes failed"
+  for pane in $(jq -r '.[].pane_id' <<<"$panes"); do
+    if ! info="$(rex block call -s "$tab_session" -b "$pane" process 2>/dev/null)" ||
+       ! root="$(jq -er '.child.pid' <<<"$info")"; then
+      block "pane $pane: can't see what it runs"; continue
+    fi
+    cwd="$(jq -r '.foreground.cwd // .child.cwd // ""' <<<"$info")"
+    owner="$(rex do -s "$pane" -b "$pane" com.superlogical.terminal.title --json 2>/dev/null |
+      jq -r 'if (.title // "" | startswith("π")) then (.owner.pid // "") else "" end' 2>/dev/null)" || owner=""
+    rc=0; jobs="$(pane_jobs "$root" "$owner" <<<"$ps_all")" || rc=$?
+    if [ "$rc" != 0 ]; then block "pane $pane: its process $root isn't running here; can't check it"; continue; fi
     while IFS= read -r job; do
-      [ -z "$job" ] || block "pane $pane runs $job; it would end with the tab, stop it first"
-    done < <(pane_jobs "$root" <<<"$ps_all")
+      [ -z "$job" ] || block "pane $pane runs process $job, which would end with the tab; stop it first"
+    done <<<"$jobs"
+    # Notes are advisory: a failed lookup only leaves its note out.
+    printf -v qcwd '%q' "$cwd"
     cmd="$(rex block call -s "$tab_session" -b "$pane" program_resume_records 2>/dev/null |
-      jq -r '[.records[]? | select(.chosen and .trusted) | .command | join(" ")][0] // empty')"
-    [ -z "$cmd" ] || NOTES+=("pane $pane: resume its conversation later with: cd $cwd && $cmd")
-    # The checkout's state may be anyone's: noted for the user, never a blocker.
+      jq -r '[.records[]? | select(.chosen and .trusted) | .command][0] // empty | map(@sh) | join(" ")' 2>/dev/null)" || cmd=""
+    if [ -n "$cmd" ]; then
+      if [ -n "$cwd" ]; then NOTES+=("pane $pane: resume its conversation later with: cd $qcwd && $cmd")
+      else NOTES+=("pane $pane: resume its conversation later, from the directory it ran in, with: $cmd"); fi
+    fi
+    # The checkout's state may be other tabs' work: noted for the user, never a blocker.
     [ -n "$cwd" ] || continue  # git -C "" would read the caller's directory
     top="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)" || continue
     case "$seen" in *"|$top|"*) continue ;; esac
@@ -161,11 +182,12 @@ close_tab_only() {
     if ab="$(git -C "$top" rev-list --left-right --count '@{upstream}...HEAD' 2>/dev/null)"; then
       state="$state, behind ${ab%%[[:space:]]*}, ahead ${ab##*[[:space:]]}"
     fi
-    state="$state, $(git -C "$top" status --porcelain | wc -l | tr -d ' ') uncommitted"
-    state="$state, $(git -C "$top" stash list | wc -l | tr -d ' ') stashed"
+    # --no-optional-locks: don't refresh the shared index while only looking.
+    state="$state, $(git --no-optional-locks -C "$top" status --porcelain 2>/dev/null | wc -l | tr -d ' ') uncommitted"
+    state="$state, $(git -C "$top" stash list 2>/dev/null | wc -l | tr -d ' ') stashed"
     NOTES+=("$top (left as is): $state")
-  done <<<"$panes"
-  [ "$(rex window ls -s "$tab_session" --json | jq '.windows | length')" != 1 ] ||
+  done
+  [ "$(rex window ls -s "$tab_session" --json 2>/dev/null | jq '.windows | length' 2>/dev/null)" != 1 ] ||
     NOTES+=("last tab of its session; the session stays open")
 }
 
@@ -184,12 +206,19 @@ else
   MY_WS="$(bash "$MUX" tab 2>/dev/null || true)"
   LABEL="$(jq -r '.label // ""' <<<"$ws_json")"
   if [ "$TAB_ONLY" = 1 ]; then
-    ! bash "$MUX" session-record "$WS" >/dev/null 2>&1 \
-      || die "Rex tab $WS has a recorded worktree; close it without --tab-only, which also removes that worktree"
+    rc=0; bash "$MUX" session-record "$WS" >/dev/null 2>&1 || rc=$?
+    case "$rc" in
+      3) ;;  # no record: an ad hoc tab
+      0) die "Rex tab $WS has a recorded worktree; close it without --tab-only, which also removes that worktree" ;;
+      *) die "can't tell whether Rex tab $WS has a record (unreadable or invalid); nothing changed" ;;
+    esac
     close_tab_only
     if [ "${#BLOCKERS[@]}" -gt 0 ]; then report blocked; exit 3; fi
     if [ "$EXECUTE" = 0 ]; then report ready; exit 0; fi
-    end_rex_session
+    # Own tab: report first, closing it ends this process.
+    [ "$WS" != "$MY_WS" ] || report closing
+    bash "$MUX" close-workspace "$WS" || die "couldn't close Rex tab $WS; nothing else changed"
+    [ "$WS" = "$MY_WS" ] || report closed
     exit 0
   fi
   # The tab -> worktree pair must come from the launch record, never from whatever

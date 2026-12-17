@@ -96,7 +96,8 @@ FAKE += r"""elif name == 'rex':
         shell = 'make dev\nserving on :3000\n'
         print({'working': working, 'draft': draft, 'shell': shell}.get(state, idle), end='')
     elif a[:2] == ['do', 'com.superlogical.terminal.title']:
-        print(json.dumps({'title': '\u03c0 - wt', 'owner': {'pid': int(os.environ['OWNER_PID'])}}))
+        owner = cfg.get('rex_owners', {}).get(argv[argv.index('-b') + 1], int(os.environ['OWNER_PID']))
+        print(json.dumps({'title': '\u03c0 - wt', 'owner': {'pid': owner}}))
     elif a[:3] == ['block', 'call', 'process']:
         root = cfg.get('rex_pane_roots', {}).get(argv[argv.index('-b') + 1])
         if root is None:
@@ -470,51 +471,70 @@ class CloseWorkspaceTests(unittest.TestCase):
                         "    print(f'p{pid}\\nR{ppid}\\nc{cmd}\\nfcwd\\nn{cwd}')\n")
         lsof.chmod(0o755)
 
-    def use_tab_only(self, peer_procs):
-        # An ad hoc tab (no record) whose peer pane works in the main checkout.
-        self.use_rex(record=False)
-        self.cfg["rex_pane_roots"] = {"block:self": 100, "block:peer": 200}
+    def use_tab_only(self, peer_procs, peer_root=200):
+        # An ad hoc tab (no record): the caller's pane runs pi 102; the peer pane's pi is
+        # 203 under run-agent, in the main checkout.
+        if "REX_BLOCK" not in self.env:
+            self.use_rex(record=False)
+        self.cfg["rex_pane_roots"] = {"block:self": 100, "block:peer": peer_root}
+        self.cfg["rex_owners"] = {"block:self": 102, "block:peer": 203}
         self.cfg["rex_pane_cwds"] = {"block:peer": str(self.repo)}
         self.cfg["rex_resume"] = {"block:peer": "s-123"}
         self.cfg["rex_windows"]["session:s9"] = ["window:t1"]  # its session's last tab
-        procs = [[100, 1, "login"], [101, 100, "-zsh"], [200, 1, "login"], [201, 200, "-zsh"],
-                 *peer_procs]
-        ps = self.bin / "ps"  # only the process table is faked
+        procs = {100: (1, "login"), 101: (100, "-zsh"), 102: (101, "pi"),
+                 200: (1, "login"), 201: (200, "-zsh"),
+                 202: (201, "bash /home/u/.local/bin/run-agent --profile x"),
+                 203: (202, "pi"), 204: (203, "node mcp-server.js"),
+                 210: (201, "-zsh"), **peer_procs}  # 210: zsh's idle prompt worker
+        ps = self.bin / "ps"  # the process table, incl. agent-mux's pi checks, is faked
         ps.write_text("#!/usr/bin/env python3\nimport os, sys\n"
-                      "if sys.argv[1:] != ['-A', '-o', 'pid=,ppid=,args=']:\n"
-                      "    os.execv('/bin/ps', ['ps', *sys.argv[1:]])\n"
-                      f"for pid, ppid, cmd in {procs!r}:\n    print(pid, ppid, cmd)\n")
+                      f"procs = {procs!r}\nargs = sys.argv[1:]\n"
+                      "if args == ['-A', '-o', 'pid=,ppid=,args=']:\n"
+                      "    [print(p, pp, c) for p, (pp, c) in procs.items()]\n"
+                      "elif '-p' in args and int(args[args.index('-p') + 1]) in procs:\n"
+                      "    pp, c = procs[int(args[args.index('-p') + 1])]\n"
+                      "    print('S' if args[args.index('-o') + 1] == 'stat=' else c)\n"
+                      "else:\n    os.execv('/bin/ps', ['ps', *args])\n")
         ps.chmod(0o755)
 
     def test_rex_tab_only_closes_just_the_tab(self):
-        # pi's children (MCP servers) and the shell -> run-agent -> pi chain don't block.
-        self.use_tab_only([[202, 201, "bash /home/u/.local/bin/run-agent --profile x"],
-                           [203, 202, "pi"], [204, 203, "node mcp-server.js"]])
-        # A recorded tab goes through the normal close, which removes its worktree.
-        self.record.write_text(json.dumps({"session_id": "session:s9", "window_id": "window:t1",
-                                           "worktree": os.path.realpath(self.wt), "branch": self.branch}))
-        r, _ = self.run_rex("--tab-only", "--execute", cwd=self.repo)
-        self.assertIn("has a recorded worktree", r.stderr)
-        self.assert_rex_untouched()
-        self.record.unlink()
+        self.use_tab_only({})
+        # A recorded tab goes through the normal close; an unreadable record is refused too.
+        for record, error in (({"window_id": "window:t1", "worktree": os.path.realpath(self.wt),
+                                "branch": self.branch}, "has a recorded worktree"),
+                              ("{", "can't tell")):
+            with self.subTest(record=record):
+                self.record.write_text(record if isinstance(record, str) else json.dumps(record))
+                r, _ = self.run_rex("--tab-only", "--execute", cwd=self.repo)
+                self.assertIn(error, r.stderr)
+                self.assert_rex_untouched()
+        # No records at all (nor their folder): nothing to look up or clean up.
+        shutil.rmtree(self.record.parent)
         refs = git(self.repo, "for-each-ref")
         r, out = self.run_rex("--tab-only", "--execute", cwd=self.repo)
         self.assertEqual((r.returncode, out["status"]), (0, "closed"), r.stderr)
         self.assertEqual(self.rex_calls()[-1], ["rex", "window", "close", "-s", "session:s9", "window:t1"])
+        self.assertFalse(self.record.parent.exists())
         # No git changes: worktree, branches and refs as they were.
         self.assertTrue(self.wt.exists())
         self.assertEqual(git(self.repo, "for-each-ref"), refs)
         notes = " ".join(out["notes"])
         self.assertIn(f"{os.path.realpath(self.repo)} (left as is): main", notes)
-        self.assertIn("pi --session s-123", notes)
+        self.assertIn("'pi' '--session' 's-123'", notes)
         self.assertIn("session stays open", notes)
 
-    def test_rex_tab_only_blocks_on_a_job_in_a_pane_shell(self):
-        self.use_tab_only([[202, 201, "npm run dev"]])
-        r, out = self.run_rex("--tab-only", "--execute", cwd=self.repo)
-        self.assertEqual(r.returncode, 3, r.stderr)
-        self.assertIn("runs 202 npm run dev", " ".join(out["blockers"]))
-        self.assert_rex_untouched()
+    def test_rex_tab_only_blocks_on_what_the_close_would_end(self):
+        for procs, root, blocker in (
+            ({205: (201, "bash ./long-job.sh")}, 200, "runs process 205 bash"),  # a shell job
+            ({205: (201, "pi")}, 200, "runs process 205 pi"),  # only the pane's own pi is exempt
+            ({}, 999, "process 999 isn't running here"),
+        ):
+            with self.subTest(blocker=blocker):
+                self.use_tab_only(procs, peer_root=root)
+                r, out = self.run_rex("--tab-only", "--execute", cwd=self.repo)
+                self.assertEqual(r.returncode, 3, r.stderr)
+                self.assertIn(blocker, " ".join(out["blockers"]))
+                self.assert_rex_untouched()
 
     def test_rex_anything_else_working_in_the_worktree_blocks(self):
         # Tab records can't see an agent in a moved tab or a dev server; the OS can.
