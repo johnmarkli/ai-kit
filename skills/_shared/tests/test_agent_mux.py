@@ -587,7 +587,7 @@ class AgentMuxTests(unittest.TestCase):
     def test_rex_tab_record_roundtrip(self):
         self.env["XDG_STATE_HOME"] = str(self.root / "state")
         wt = self.git_worktree()
-        self.assertEqual(self.mux("session-record", "window:w1").returncode, 1)
+        self.assertEqual(self.mux("session-record", "window:w1").returncode, 3)  # no record at all
         r = self.mux("register-session", "session:s1", str(wt), "--window", "window:w1")
         self.assertEqual(r.returncode, 0, r.stderr)
         rec = json.loads(self.mux("session-record", "window:w1").stdout)
@@ -600,7 +600,7 @@ class AgentMuxTests(unittest.TestCase):
         self.assertEqual(self.mux("register-session", "window:w1", "--closing").returncode, 0)
         self.assertTrue(json.loads(self.mux("session-record", "window:w1").stdout)["closing"])
         self.mux("unregister-session", "window:w1")
-        self.assertEqual(self.mux("session-record", "window:w1").returncode, 1)
+        self.assertEqual(self.mux("session-record", "window:w1").returncode, 3)
         self.assertEqual([p.name for p in folder.iterdir()], [])  # no temp files left
 
     def test_rex_records_are_by_tab_only(self):

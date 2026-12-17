@@ -5,11 +5,15 @@
 #
 # Usage:
 #   close-workspace.sh [--workspace <id>] [--worktree <path>] [--gh-repo <owner/name>] [--execute]
+#   close-workspace.sh --tab-only [--workspace window:…] [--execute]   # Rex, unrecorded tab
 #
 # herdr knows each workspace's worktree. Rex doesn't, so task launches record it per
 # tab (window id). Under Rex only tabs are closed, never sessions: --workspace must be
 # a window:… id, default the current tab. Unrecorded tabs are refused with the command
 # to record them, and so is a --worktree that disagrees with the record.
+# --tab-only closes an ad hoc tab with no task worktree (e.g. one working in the main
+# checkout): it checks the tab's panes and processes, notes checkout state, and closes
+# only the tab. No git changes, ever.
 # Without --execute it only checks and prints the plan (always safe).
 # Prints JSON: workspace, worktree, branch, pr, blockers[], actions[], status.
 # Exit codes: 0 ok (checked or closed), 3 blocked (nothing changed), 1 error.
@@ -30,14 +34,15 @@ keepers() {
     p ~ ENVIRON["CW_ENV_RE"] || !(p ~ ENVIRON["CW_TOOL_RE"] || p ~ ENVIRON["CW_BUILD_RE"])'
 }
 
-WS="" WT_ARG="" GH_REPO="" EXECUTE=0 CLOSE_ACTION=""
+WS="" WT_ARG="" GH_REPO="" EXECUTE=0 TAB_ONLY=0 CLOSE_ACTION=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --workspace) WS="$2"; shift 2 ;;
     --worktree) WT_ARG="$2"; shift 2 ;;
     --gh-repo) GH_REPO="$2"; shift 2 ;;
     --execute) EXECUTE=1; shift ;;
-    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    --tab-only) TAB_ONLY=1; shift ;;
+    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
     *) die "unknown arg: $1" ;;
   esac
 done
@@ -45,6 +50,8 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 MUX="$SCRIPT_DIR/../../_shared/agent-mux.sh"
 BACKEND="$(bash "$MUX" backend)" || die "not running inside herdr or Rex"
+[ "$TAB_ONLY" = 0 ] || { [ "$BACKEND" = rex ] && [ -z "$WT_ARG" ]; } \
+  || die "--tab-only is for Rex tabs and takes no --worktree"
 for c in git gh jq; do command -v "$c" >/dev/null || die "$c not on PATH"; done
 if [ "$BACKEND" = rex ]; then
   [ -n "$WS" ] || WS="$(bash "$MUX" tab)" || die "can't identify the current Rex tab: pass --workspace window:…"
@@ -104,6 +111,103 @@ end_rex_session() {
   fi
 }
 
+# Rex, --tab-only: an ad hoc tab has no worktree of its own (its checkout may be shared
+# with other tabs), so nothing on disk is attributed to it or changed, and records are
+# never touched. It blocks on what closing the tab would end: a pane that isn't idle pi
+# (check_panes), or any process under a pane other than its live pi (found from the
+# terminal title's owner, as agent-mux detects it), pi's own children, the processes
+# leading to it, and bare shells (no script or command: e.g. zsh's prompt worker; what
+# runs under them still counts).
+# Jobs whose parent shell already exited have left the pane's tree and aren't seen;
+# they survive the close.
+# The caller's own pane is checked from this process instead of its title (which a
+# wrapper can keep after pi exits): the pi that runs this script, or this script.
+# Prints "pid program" for each such process under pane root $1 with terminal-title owner $2 (may be
+# empty), from `ps -A -o pid=,ppid=,args=` on stdin; exits 2 if $1 isn't running. With
+# $3 (the caller's pane), that process is the pane's pi instead.
+pane_jobs() {
+  awk -v root="$1" -v owner="$2" -v anchor="${3:-}" '
+    function under(p, a,   n) { n = 0; while ((p in pp) && n++ < 1000) { if (p == a) return 1; if (p == root) return 0; p = pp[p] } return 0 }
+    { pid = $1; pp[pid] = $2; exe = $3; sub(/^-/, "", exe); sub(/.*\//, "", exe)
+      line = $0; sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]*/, "", line)
+      bare[pid] = line ~ /^-?([^ ]*\/)?(zsh|bash|fish|sh|dash|ksh|tcsh)( --?[A-Za-z][A-Za-z-]*)*[ \t]*$/
+      name[pid] = ($3 ~ /^<defunct>/) ? "<defunct>" : exe }
+    END {
+      if (!(root in pp)) exit 2
+      do { c = 0; for (p in pp) if (!(p in desc) && (pp[p] == root || (pp[p] in desc))) { desc[p] = 1; c++ } } while (c > 0)
+      # The live pi the title owner leads (the owner itself, or e.g. run-agent'"'"'s child).
+      # A stale title (pi exited) leaves none, and then nothing is exempt.
+      pi = ""
+      if (anchor != "") { if (anchor == root || (anchor in desc)) pi = anchor }  # pi may be the root
+      else if (owner == root || (owner in desc)) {  # launch wrappers are the pane'"'"'s root
+        if (name[owner] == "pi") pi = owner
+        else for (p in desc) if (name[p] == "pi" && under(p, owner)) { pi = p; break }
+      }
+      ok[root] = 1
+      if (pi != "") {
+        p = pi; n = 0; while (p != root && n++ < 1000) { ok[p] = 1; p = pp[p] }
+        mine[pi] = 1
+        do { c = 0; for (p in desc) if (!(p in mine) && (pp[p] in mine)) { mine[p] = 1; c++ } } while (c > 0)
+      }
+      for (p in desc) if (!(p in ok) && !(p in mine) && !bare[p] && name[p] != "<defunct>") print p " " name[p]
+    }'
+}
+
+close_tab_only() {
+  WT="" BRANCH="" HEAD_SHA="" PR_JSON=null ACTIONS=("$CLOSE_ACTION") NOTES=()
+  check_panes  # sets $panes: one listing for both checks
+  local ps_all pane info root cwd owner jobs job cmd qcwd top state ab n seen="" rc
+  ps_all="$(ps -A -o pid=,ppid=,args=)" || die "listing processes failed"
+  # This script's pi (nearest ancestor named pi), else this script; see pane_jobs.
+  local p=$$ n=0 a CALLER=$$
+  while [ "$p" -gt 1 ] && [ $((n += 1)) -lt 100 ]; do
+    a="$(ps -o args= -p "$p" 2>/dev/null)" || break
+    a="${a%% *}"; a="${a#-}"
+    if [ "${a##*/}" = pi ]; then CALLER=$p; break; fi
+    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')" || break
+    [ -n "$p" ] || break
+  done
+  for pane in $(jq -r '.[].pane_id' <<<"$panes"); do
+    if ! info="$(rex block call -s "$tab_session" -b "$pane" process 2>/dev/null)" ||
+       ! root="$(jq -er '.child.pid' <<<"$info")"; then
+      block "pane $pane: can't see what it runs"; continue
+    fi
+    cwd="$(jq -r '.foreground.cwd // .child.cwd // ""' <<<"$info")"
+    owner="$(rex do -s "$pane" -b "$pane" com.superlogical.terminal.title --json 2>/dev/null |
+      jq -r 'if (.title // "" | startswith("π")) then (.owner.pid // "") else "" end' 2>/dev/null)" || owner=""
+    rc=0; jobs="$(pane_jobs "$root" "$owner" "$([ "$pane" != "$SELF" ] || echo "$CALLER")" <<<"$ps_all")" || rc=$?
+    if [ "$rc" != 0 ]; then block "pane $pane: its process $root isn't running here; can't check it"; continue; fi
+    while IFS= read -r job; do
+      [ -z "$job" ] || block "pane $pane runs process $job, which would end with the tab; stop it first"
+    done <<<"$jobs"
+    # Notes are advisory: a failed lookup only leaves its note out.
+    printf -v qcwd '%q' "$cwd"
+    cmd="$(rex block call -s "$tab_session" -b "$pane" program_resume_records 2>/dev/null |
+      jq -r '[.records[]? | select(.chosen and .trusted) | .command][0] // empty | map(@sh) | join(" ")' 2>/dev/null)" || cmd=""
+    if [ -n "$cmd" ]; then
+      if [ -n "$cwd" ]; then NOTES+=("pane $pane: resume its conversation later with: cd $qcwd && $cmd")
+      else NOTES+=("pane $pane: resume its conversation later, from the directory it ran in, with: $cmd"); fi
+    fi
+    # The checkout's state may be other tabs' work: noted for the user, never a blocker.
+    [ -n "$cwd" ] || continue  # git -C "" would read the caller's directory
+    top="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)" || continue
+    case "$seen" in *"|$top|"*) continue ;; esac
+    seen="$seen|$top|"
+    state="$(git -C "$top" symbolic-ref --short -q HEAD || echo "detached HEAD")"
+    if ab="$(git -C "$top" rev-list --left-right --count '@{upstream}...HEAD' 2>/dev/null)"; then
+      state="$state, behind ${ab%%[[:space:]]*}, ahead ${ab##*[[:space:]]}"
+    fi
+    # --no-optional-locks: don't refresh the shared index while only looking.
+    n="$(git --no-optional-locks -C "$top" status --porcelain 2>/dev/null | wc -l | tr -d ' ')" || n="?"
+    state="$state, $n uncommitted"
+    n="$(git -C "$top" stash list 2>/dev/null | wc -l | tr -d ' ')" || n="?"
+    state="$state, $n stashed"
+    NOTES+=("$top (left as is): $state")
+  done
+  [ "$(rex window ls -s "$tab_session" --json 2>/dev/null | jq '.windows | length' 2>/dev/null)" != 1 ] ||
+    NOTES+=("last tab of its session; the session stays open")
+}
+
 # --- resolve workspace -> worktree -> branch ---
 if [ "$BACKEND" = herdr ]; then
   ws_json="$(herdr workspace get "$WS")" || die "herdr workspace get $WS failed"
@@ -118,6 +222,22 @@ else
   ws_json="$(rex window inspect -s "$tab_session" "$WS" --json)" || die "rex window inspect $WS failed"
   MY_WS="$(bash "$MUX" tab 2>/dev/null || true)"
   LABEL="$(jq -r '.label // ""' <<<"$ws_json")"
+  if [ "$TAB_ONLY" = 1 ]; then
+    rc=0; bash "$MUX" session-record "$WS" >/dev/null 2>&1 || rc=$?
+    case "$rc" in
+      3) ;;  # no record: an ad hoc tab
+      0) die "Rex tab $WS has a recorded worktree; close it without --tab-only, which also removes that worktree" ;;
+      *) die "can't tell whether Rex tab $WS has a record (unreadable or invalid); nothing changed" ;;
+    esac
+    close_tab_only
+    if [ "${#BLOCKERS[@]}" -gt 0 ]; then report blocked; exit 3; fi
+    if [ "$EXECUTE" = 0 ]; then report ready; exit 0; fi
+    # Own tab: report first, closing it ends this process.
+    [ "$WS" != "$MY_WS" ] || report closing
+    bash "$MUX" close-workspace "$WS" || die "couldn't close Rex tab $WS; nothing else changed"
+    [ "$WS" = "$MY_WS" ] || report closed
+    exit 0
+  fi
   # The tab -> worktree pair must come from the launch record, never from whatever
   # directory the caller happens to be in. For an unrecorded tab (opened by hand),
   # suggest the caller's own task worktree, but only the user may confirm the pair.
@@ -141,7 +261,9 @@ Nothing changed. If $cand is this task's worktree, confirm with the user, then r
     die "Rex tab $WS (\"$LABEL\") has no recorded worktree: it wasn't opened by start-task-agent.
 Nothing changed. Find the worktree this tab works in and confirm it with the user, then record it
 (append the worktree path, quoted) and re-run:
-  ${fix% } <WORKTREE> --window $WS"
+  ${fix% } <WORKTREE> --window $WS
+If the tab has no task worktree of its own (e.g. it works in the main checkout), confirm
+with the user, then re-run with --tab-only: it closes only the tab and changes no files."
   fi
   WT="$(jq -r '.worktree // ""' <<<"$REC")"
   REC_BRANCH="$(jq -r '.branch // ""' <<<"$REC")"

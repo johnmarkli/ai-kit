@@ -248,6 +248,8 @@ reports and stops. Otherwise it removes the worktree (no `--force`), deletes the
 branch (kept while the PR is open or checked out elsewhere), prunes remotes, and
 closes the workspace (Rex: just the tab) last. Temp dirs under `/tmp` are listed, never deleted (they can
 be shared across workspaces). The script is check-only unless passed `--execute`.
+For an ad hoc Rex tab with no task worktree (e.g. working in the main checkout),
+`--tab-only` checks its panes and shell jobs and closes just the tab, changing no files.
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s skills/close-workspace/tests -v
