@@ -131,7 +131,8 @@ pane_jobs() {
     END {
       if (!(root in pp)) exit 2
       ok[root] = 1
-      if (owner != "" && (owner in pp)) {
+      # A stale title can name a shell (or a zombie) after pi exited: no pi then.
+      if (owner != "" && (owner in pp) && !bare[owner] && name[owner] != "<defunct>") {
         path = ""; p = owner; n = 0
         while ((p in pp) && p != root && n++ < 1000) { path = path " " p; p = pp[p] }
         if (p == root) { k = split(path, q, " "); for (i = 1; i <= k; i++) ok[q[i]] = 1; mine[owner] = 1 }
@@ -150,7 +151,7 @@ pane_jobs() {
 close_tab_only() {
   WT="" BRANCH="" HEAD_SHA="" PR_JSON=null ACTIONS=("$CLOSE_ACTION") NOTES=()
   check_panes  # sets $panes: one listing for both checks
-  local ps_all pane info root cwd owner jobs job cmd qcwd top state ab seen="" rc
+  local ps_all pane info root cwd owner jobs job cmd qcwd top state ab n seen="" rc
   ps_all="$(ps -A -o pid=,ppid=,args=)" || die "listing processes failed"
   for pane in $(jq -r '.[].pane_id' <<<"$panes"); do
     if ! info="$(rex block call -s "$tab_session" -b "$pane" process 2>/dev/null)" ||
@@ -183,8 +184,10 @@ close_tab_only() {
       state="$state, behind ${ab%%[[:space:]]*}, ahead ${ab##*[[:space:]]}"
     fi
     # --no-optional-locks: don't refresh the shared index while only looking.
-    state="$state, $(git --no-optional-locks -C "$top" status --porcelain 2>/dev/null | wc -l | tr -d ' ') uncommitted"
-    state="$state, $(git -C "$top" stash list 2>/dev/null | wc -l | tr -d ' ') stashed"
+    n="$(git --no-optional-locks -C "$top" status --porcelain 2>/dev/null | wc -l | tr -d ' ')" || n="?"
+    state="$state, $n uncommitted"
+    n="$(git -C "$top" stash list 2>/dev/null | wc -l | tr -d ' ')" || n="?"
+    state="$state, $n stashed"
     NOTES+=("$top (left as is): $state")
   done
   [ "$(rex window ls -s "$tab_session" --json 2>/dev/null | jq '.windows | length' 2>/dev/null)" != 1 ] ||

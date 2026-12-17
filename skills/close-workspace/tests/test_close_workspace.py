@@ -524,13 +524,17 @@ class CloseWorkspaceTests(unittest.TestCase):
         self.assertIn("session stays open", notes)
 
     def test_rex_tab_only_blocks_on_what_the_close_would_end(self):
-        for procs, root, blocker in (
-            ({205: (201, "bash ./long-job.sh")}, 200, "runs process 205 bash"),  # a shell job
-            ({205: (201, "pi")}, 200, "runs process 205 pi"),  # only the pane's own pi is exempt
-            ({}, 999, "process 999 isn't running here"),
+        for procs, root, owners, blocker in (
+            ({205: (201, "bash ./long-job.sh")}, 200, {}, "runs process 205 bash"),  # a shell job
+            ({205: (201, "pi")}, 200, {}, "runs process 205 pi"),  # only the pane's own pi is exempt
+            ({}, 999, {}, "process 999 isn't running here"),
+            # The caller's pane skips the idle check; a stale title naming its shell
+            # exempts nothing.
+            ({105: (101, "sleep 600")}, 200, {"block:self": 101}, "runs process 105 sleep"),
         ):
             with self.subTest(blocker=blocker):
                 self.use_tab_only(procs, peer_root=root)
+                self.cfg["rex_owners"].update(owners)
                 r, out = self.run_rex("--tab-only", "--execute", cwd=self.repo)
                 self.assertEqual(r.returncode, 3, r.stderr)
                 self.assertIn(blocker, " ".join(out["blockers"]))

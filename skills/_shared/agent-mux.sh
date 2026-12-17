@@ -772,8 +772,15 @@ case "$sub" in
           rm -f "$f"
         done ;;
       session-record)
-        # Exit 3 only when there's no record at all; other failures mean "can't tell".
-        [[ -e "$reg" || -L "$reg" ]] || { echo "agent-mux: no recorded worktree for $win" >&2; exit 3; }
+        # Exit 3 only when there's provably no record; other failures mean "can't tell".
+        # A folder we can't search hides its files from -e, so absence counts only if the
+        # nearest existing folder on the way to the record is searchable.
+        if [[ ! -e "$reg" && ! -L "$reg" ]]; then
+          d="$reg_dir"
+          while [[ ! -e "$d" && "$d" != / ]]; do d="$(dirname "$d")"; done
+          [[ -d "$d" && -x "$d" ]] || die "can't tell whether $win has a record: $d isn't searchable"
+          echo "agent-mux: no recorded worktree for $win" >&2; exit 3
+        fi
         [[ -r "$reg" ]] || die "no recorded worktree for $win"
         jq -ec --arg w "$win" 'select(.window_id == $w)' "$reg" || die "no recorded worktree for $win" ;;
       unregister-session) rm -f "$reg" ;;
