@@ -31,7 +31,9 @@ inquiry → pre-appointment (MRR + HOI) → appointment (exam) → post-appointm
 - Never edit `schema.graphql` or run `amplify push` unless explicitly asked.
 - Never push to `main`; never merge without approval.
 - Task names a registered feature → read `docs/features/<key>/ARCHITECTURE.md` before code.
-- Temp files under `/tmp/<branch>/`, never flat `/tmp/foo`.
+- Temp files under `/tmp/<branch>/`, never flat `/tmp/foo`; except an output path the
+  controlling workflow requires exactly (e.g. review-and-plan's private
+  `/tmp/review-and-plan-<uid>/…` report): use it as given.
 - Adding a FastAPI route silently 404s until `cdk/lib/ecs.config.ts` knows the path (`add-api-server-endpoint` skill).
 
 ## Git / PR workflow

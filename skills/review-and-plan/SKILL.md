@@ -115,6 +115,8 @@ no git mutations or published comments, no recursive `review-and-plan` invocatio
 - Concision is optional improvement, not a correctness gate. Prove proposed
   simplifications preserve behavior and protect useful safeguards/coverage.
 - Produce one final report, without stopping to await approval between passes:
+  - Title: `# Review: PR #<number> <title>`, with the PR URL on the next line
+    (local diff: the branch and base instead).
   - Snapshot: PR/base/head, local-change scope, drift if any.
   - Summary (incl. scope and what it deliberately doesn't cover) and correctness
     findings **C1, C2, ...** with severity, file/lines, evidence, impact, and
@@ -137,9 +139,12 @@ reviewer fresh (section 4), so scope, SHAs, intent and decisions must all be in 
 fork contains the parent's private conversation; keep it local. The prompt must
 ask the reviewer to write the final report to `<handoff-dir>/review.md` (absolute
 path), ending with the completion marker, and then reply with a short summary instead
-of the report:
+of the report. Say the path is required exactly as given (repo or profile temp-file
+rules, such as indigo's `/tmp/<branch>/`, don't apply to it), and that if it can't
+write there it should say so in its reply rather than choose another path:
 
 ```text
+PR #<number>: <title> <PR URL>
 Report: <handoff-dir>/review.md
 Recommendation: <approve / approve with follow-ups / request changes>
 - C1 (<severity>): <one line, file:line>
@@ -227,15 +232,27 @@ unsent in the editor: read the pane and surface it; don't resubmit blindly:
 bash "$MUX" prompt "$PANE_ID" "$PROMPT_FILE" --wait 120000
 ```
 
-Status detection can lag (herdr: `agent_prompt_stalled`, or `wait` returning while
-the pane still shows a spinner; Rex: inferred from the screen). Poll for the report
-file and its marker as the primary completion signal.
+Then wait with the bundled helper rather than your own loop, which would miss a
+reviewer that stopped without writing the report (e.g. wrote it elsewhere, or hit an
+error):
 
-- A timeout/stalled response isn't proof of failed delivery. Inspect state/output
-  before deciding anything; never blindly submit again.
-- If still working, continue bounded waits with
-  `bash "$MUX" wait <pane_id> --timeout 120000` (prints the resulting status). Keep waiting for both passes;
-  don't stop after the correctness report or plan from partial output.
+```bash
+bash <skill-dir>/scripts/wait-review.sh "$PANE_ID" <handoff-dir>/review.md [--timeout 1800]
+```
+
+It checks the report and the reviewer's status every 10 s and prints only the
+outcome. Exit 0: the report is complete. Exit 3 (`idle-without-report`): the reviewer
+went idle without a complete report; the missing-report rule below applies (read the
+pane there: its short reply usually says why). Exit 4: blocked, gone, or status
+unknown/remote for 6 checks; read the pane and surface it. Exit 2: deadline reached
+without an outcome; run it again (bounded) or ask the user. Status detection can lag (herdr: `agent_prompt_stalled`; Rex: inferred
+from the screen), so it ignores early idles and treats the report marker as the
+completion signal.
+
+- A timeout/stalled `prompt` response isn't proof of failed delivery. Inspect
+  state/output before deciding anything; never blindly submit again.
+- Keep waiting for both passes; don't stop after the correctness report or plan from
+  partial output.
 - If blocked by approval, a question, or an error, read the UI and surface the
   blocker. Don't answer prompts automatically. An `idle`/`done` state alone isn't
   proof the review succeeded; `unknown` isn't completion either. Under Rex, status is
