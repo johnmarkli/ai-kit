@@ -98,8 +98,8 @@ Options:
 The script prints JSON with `backend`, `workspace_id`, `window_id` (Rex, else null), `label`, `pane_id`, `worktree`, `branch`, and `base_sha`.
 
 Under herdr, `herdr worktree create` makes the worktree. Under Rex, the script runs
-`git worktree add` into the same layout herdr uses
-(`~/.herdr/worktrees/<repo>/<branch with / as ->`), then opens the tab there. The tab is
+`git worktree add` into `~/worktrees/<repo>/<branch with / as ->`
+(`WORKTREE_ROOT` overrides `~/worktrees`), then opens the tab there. The tab is
 recorded with its worktree (by window id) as part of the launch, so `close-workspace`
 can close it later.
 
@@ -127,7 +127,7 @@ sleep 10; bash "$MUX" read <pane_id> --lines 40
 ```
 - **Trust prompt** (pi's "Trust project folder?" on a new worktree path): **don't answer it yourself.** Tell the user the options and let them choose:
   - Trust this folder
-  - Trust parent `~/.herdr/worktrees/<repo>`, which covers future worktrees
+  - Trust parent (e.g. `~/worktrees/<repo>` on Rex), which covers future worktrees
   - Trust for this session only
 
   If they pick one, read the pane first (`bash "$MUX" read <pane_id> --lines 20`) to see

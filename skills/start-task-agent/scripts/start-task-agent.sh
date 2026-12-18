@@ -131,11 +131,11 @@ if [ -z "$BASE" ]; then
 fi
 LABEL="${LABEL:-$(label_from_branch "$BRANCH")}"
 
-# Same layout herdr uses, so both tools (and pi's folder trust) see one set of worktrees.
+# ~/worktrees/<repo>/<branch>, so pi can trust one parent folder per repo.
 # Name by the main checkout even when --repo is itself a linked worktree.
 if [ -z "$RESUME" ]; then
   REPO_NAME="$(basename "$(dirname "$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)")")"
-  WT_PATH="${WORKTREE_ROOT:-$HOME/.herdr/worktrees}/$REPO_NAME/${BRANCH//\//-}"
+  WT_PATH="${WORKTREE_ROOT:-$HOME/worktrees}/$REPO_NAME/${BRANCH//\//-}"
 fi
 
 # Pass the prompt by reference, never inline: inlined text lands in the agent's argv,
