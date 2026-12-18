@@ -115,6 +115,8 @@ no git mutations or published comments, no recursive `review-and-plan` invocatio
 - Concision is optional improvement, not a correctness gate. Prove proposed
   simplifications preserve behavior and protect useful safeguards/coverage.
 - Produce one final report, without stopping to await approval between passes:
+  - Title: `# Review: PR #<number> <title>`, with the PR URL on the next line
+    (local diff: the branch and base instead).
   - Snapshot: PR/base/head, local-change scope, drift if any.
   - Summary (incl. scope and what it deliberately doesn't cover) and correctness
     findings **C1, C2, ...** with severity, file/lines, evidence, impact, and
@@ -142,6 +144,7 @@ rules, such as indigo's `/tmp/<branch>/`, don't apply to it), and that if it can
 write there it should say so in its reply rather than choose another path:
 
 ```text
+PR #<number>: <title> <PR URL>
 Report: <handoff-dir>/review.md
 Recommendation: <approve / approve with follow-ups / request changes>
 - C1 (<severity>): <one line, file:line>
@@ -237,12 +240,12 @@ error):
 bash <skill-dir>/scripts/wait-review.sh "$PANE_ID" <handoff-dir>/review.md [--timeout 1800]
 ```
 
-It checks the report and the reviewer's status every 10 s. Exit 0: the report is
-complete. Exit 3 (`idle-without-report`): the reviewer went idle without a complete
-report; it prints the pane's last lines (its short reply usually says why), and the
-missing-report rule below applies. Exit 4: blocked, gone, or status unknown for a
-minute; surface it. Exit 2: still working at the timeout; run it again (bounded) or
-ask the user. Status detection can lag (herdr: `agent_prompt_stalled`; Rex: inferred
+It checks the report and the reviewer's status every 10 s and prints only the
+outcome. Exit 0: the report is complete. Exit 3 (`idle-without-report`): the reviewer
+went idle without a complete report; the missing-report rule below applies (read the
+pane there: its short reply usually says why). Exit 4: blocked, gone, or status
+unknown/remote for 6 checks; read the pane and surface it. Exit 2: deadline reached
+without an outcome; run it again (bounded) or ask the user. Status detection can lag (herdr: `agent_prompt_stalled`; Rex: inferred
 from the screen), so it ignores early idles and treats the report marker as the
 completion signal.
 

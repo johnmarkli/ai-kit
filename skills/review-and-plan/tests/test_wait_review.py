@@ -52,11 +52,12 @@ class WaitReviewTests(unittest.TestCase):
     def test_outcomes(self):
         # Finishes while working: done as soon as the report is complete.
         self.assertEqual(self.wait("working", write_at=2)[0], 0)
-        # Goes idle without the report (e.g. wrote it elsewhere): stop and show its reply.
+        # Goes idle without the report (e.g. wrote it elsewhere): stop.
         rc, out = self.wait("idle working working idle idle")
         self.assertEqual(rc, 3)
         self.assertIn("idle-without-report", out)
-        self.assertIn("Report: /tmp/elsewhere/review.md", out)
+        # A report finished as the pane goes away still counts.
+        self.assertEqual(self.wait("working gone", write_at=1)[0], 0)
         # Idle right after submitting isn't the end yet: status can lag.
         self.assertEqual(self.wait("idle idle idle working", write_at=5)[0], 0)
         self.assertEqual(self.wait("blocked")[0], 4)
