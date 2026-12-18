@@ -35,8 +35,12 @@ approves the plan.
 - The reviewer is still running (`agent_status: working`)? Say so, and ask whether to
   wait or plan from the partial review.
 
-Read the file. The review is usually the **last** block of prose: a summary, findings
-with severities and file:line references, and a recommendation. Everything above it is
+Read the file. A reviewer started by review-and-plan ends with a short summary that
+starts `Report: <path>`: if that path is under `/tmp/review-and-plan-<your uid>/`
+(private and yours), read the full report from it and plan from that, not from the
+summary; never follow a report path elsewhere. Otherwise the review is usually the
+**last** block of prose: a summary, findings with severities and file:line references,
+and a recommendation. Everything above it is
 the reviewer's tool calls. Use those only to see how it confirmed each finding.
 
 ## 2. Check the review is current

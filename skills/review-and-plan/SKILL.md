@@ -66,7 +66,8 @@ null. Act on `status`:
     changed per earlier finding ID and any new intent or decisions since.
   - **Different PR, or no `last_review`:** a full review in the section 3 format,
     stating the new scope and that earlier reviews in its history are background only.
-  - Keep the same constraints, report format, report file, and completion marker.
+  - Keep the same constraints, report format, report file, completion marker, and
+    short summary reply.
   Then continue at section 5 with `pane_id` from the JSON. Skip the readiness poll;
   `prompt` re-checks the pane right before submitting (`bash "$MUX" status <pane_id>`
   must show `idle`/`done`).
@@ -134,9 +135,23 @@ no git mutations or published comments, no recursive `review-and-plan` invocatio
 Write `prompt.md` so it works without the conversation: a long session starts the
 reviewer fresh (section 4), so scope, SHAs, intent and decisions must all be in it. A
 fork contains the parent's private conversation; keep it local. The prompt must
-ask the reviewer to print the final report **and** write it verbatim to
-`<handoff-dir>/review.md` (absolute path) with the same completion marker: herdr
-scrollback from a narrow pane is often unreadable, and Rex can drop it entirely.
+ask the reviewer to write the final report to `<handoff-dir>/review.md` (absolute
+path), ending with the completion marker, and then reply with a short summary instead
+of the report:
+
+```text
+Report: <handoff-dir>/review.md
+Recommendation: <approve / approve with follow-ups / request changes>
+- C1 (<severity>): <one line, file:line>
+- H1: <decision needed, one line>
+- S1: <one line>
+```
+
+At most ~10 lines, one line per finding ("No findings" when both passes are clean),
+in fresh words: no evidence, fixes or sentences copied from the report. Why: the file
+is what you read (herdr scrollback from a narrow pane is often unreadable, and Rex can
+drop it entirely), and re-printing a long report right after writing it is where
+OpenAI's usage-policy flag has hit reviewers.
 
 ## 4. Launch on the left (only when no reviewer was reused)
 
@@ -225,14 +240,15 @@ file and its marker as the primary completion signal.
   proof the review succeeded; `unknown` isn't completion either. Under Rex, status is
   inferred from the terminal title and pi's bottom-of-screen UI (no native agent
   detection), so trust the report marker over the status.
-- Read `<handoff-dir>/review.md`; fall back to `bash "$MUX" read <pane_id> --lines 1500`.
+- Read `<handoff-dir>/review.md`: plan from the file, never from the pane's summary.
   Require the final report for **both** passes and its completion marker, not an
   echoed prompt containing the marker. If idle but incomplete, inspect the reason;
   ask for the missing pass only when safe, not by repeating the original task.
 - Under Rex, `read` returns only what Rex still holds, and pi's redraws (e.g. after
   compaction) can drop earlier scrollback, so rely on the report file there.
-- If the report file is missing and scrollback is unreadable, ask this reviewer to
-  write the full report to that path and reply with it. Wait and read that file.
+- If the report file is missing, read the pane (`bash "$MUX" read <pane_id>`) for the
+  reason, then ask this reviewer once to write the full report to that path. Wait and
+  read that file.
   Don't fabricate missing findings.
 - Only once the report has **both** passes and its completion marker, record it so
   the next run can re-review from this head. Never record a request that didn't
