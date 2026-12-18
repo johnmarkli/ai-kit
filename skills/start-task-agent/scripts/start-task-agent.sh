@@ -161,7 +161,7 @@ if [ -z "$RESUME" ] && git -C "$REPO" show-ref --verify --quiet "refs/heads/$BRA
   wt="$(git -C "$REPO" worktree list --porcelain | awk -v b="branch refs/heads/$BRANCH" \
     '/^worktree /{w=substr($0,10)} $0==b{print w; exit}')"
   [ -n "$wt" ] || die "branch already exists: $BRANCH (not checked out anywhere; pick another name)"
-  [ "$wt" = "$WT_PATH" ] || REX_RECOVER="${REX_RECOVER/"$(printf %q "$WT_PATH")"/$(printf %q "$wt")}"
+  [ "$wt" = "$(cd "$WT_PATH" 2>/dev/null && pwd -P)" ] || REX_RECOVER="${REX_RECOVER/"$(printf %q "$WT_PATH")"/$(printf %q "$wt")}"
   die "branch already exists: $BRANCH (pick another name, or relaunch its agent in $wt with: $REX_RECOVER)"
 fi
 
