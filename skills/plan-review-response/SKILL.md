@@ -24,10 +24,11 @@ approves the plan.
 ```
 - This reads every *other* agent pane in the current herdr workspace or Rex session
   and writes each pane's recent output to `/tmp/plan-review-response/<ws>/<pane>.txt`.
-- It prints JSON per pane: `agent_status`, `cwd`, `file`, `looks_like_review`, and for a
-  review-and-plan reviewer's short `Report: <path>` reply, `report_file` (the report,
-  verified: a complete `review.md` in your private review folder) or `report_problem`
-  (why that line was rejected).
+- It prints JSON per pane: `agent_status`, `cwd`, `file`, `looks_like_review`, and,
+  only for a verified review-and-plan reviewer pane replying `Report: <path>`, one of:
+  `report_file` (a complete `review.md` in your private review folder that
+  review-and-plan recorded as that reviewer's latest review), `report_candidate`
+  (complete and in place, but not recorded) or `report_problem` (rejected, and why).
   Rex can't report a pane's `cwd` (it's `null`) and its status is read from pi's screen.
 - Pick the pane that has `looks_like_review: true` and the same `cwd` / worktree as
   you (under Rex, check the worktree path in the pane's output instead).
@@ -39,8 +40,10 @@ approves the plan.
   wait or plan from the partial review.
 
 **`report_file` set:** read that file and plan from it, never from the pane's summary.
-**`report_problem` set:** tell the user why and stop; don't follow the path or plan from
-the summary. Don't read report paths from pane text yourself.
+**`report_candidate` set:** show the user the pane and path and ask whether that's the
+review to plan from; read it only once they confirm. **`report_problem` set:** tell the
+user why and stop; don't follow the path or plan from the summary. Don't read report
+paths from pane text yourself.
 
 Otherwise read the pane's file. The review is usually the **last** block of prose: a summary, findings with severities and file:line references,
 and a recommendation. Everything above it is
