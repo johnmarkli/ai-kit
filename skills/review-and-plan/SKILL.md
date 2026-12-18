@@ -115,8 +115,8 @@ no git mutations or published comments, no recursive `review-and-plan` invocatio
 - Concision is optional improvement, not a correctness gate. Prove proposed
   simplifications preserve behavior and protect useful safeguards/coverage.
 - Produce one final report, without stopping to await approval between passes:
-  - Title: `# Review: PR #<number> <title>`, with the PR URL on the next line
-    (local diff: the branch and base instead).
+  - Title: `# Review: [PR #<number>: <title>](<PR URL>)` (pi shows just the text,
+    clickable; local diff: the branch and base instead).
   - Snapshot: PR/base/head, local-change scope, drift if any.
   - Summary (incl. scope and what it deliberately doesn't cover) and correctness
     findings **C1, C2, ...** with severity, file/lines, evidence, impact, and
@@ -144,7 +144,7 @@ rules, such as indigo's `/tmp/<branch>/`, don't apply to it), and that if it can
 write there it should say so in its reply rather than choose another path:
 
 ```text
-PR #<number>: <title> <PR URL>
+[PR #<number>: <title>](<PR URL>)
 Report: <handoff-dir>/review.md
 Recommendation: <approve / approve with follow-ups / request changes>
 - C1 (<severity>): <one line, file:line>
