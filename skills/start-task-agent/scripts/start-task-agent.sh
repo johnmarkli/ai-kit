@@ -157,7 +157,12 @@ if [ -z "$RESUME" ] && git -C "$REPO" show-ref --verify --quiet "refs/heads/$BRA
   if [ "$BACKEND" = herdr ]; then
     die "branch already exists: $BRANCH (pick another name or open the existing worktree with 'herdr worktree open')"
   fi
-  die "branch already exists: $BRANCH (pick another name, or if its worktree is at $WT_PATH, relaunch the agent there with: $REX_RECOVER)"
+  # Point at where the branch is really checked out (older tasks may use another root).
+  wt="$(git -C "$REPO" worktree list --porcelain | awk -v b="branch refs/heads/$BRANCH" \
+    '/^worktree /{w=substr($0,10)} $0==b{print w; exit}')"
+  [ -n "$wt" ] || die "branch already exists: $BRANCH (not checked out anywhere; pick another name)"
+  [ "$wt" = "$WT_PATH" ] || REX_RECOVER="${REX_RECOVER/"$(printf %q "$WT_PATH")"/$(printf %q "$wt")}"
+  die "branch already exists: $BRANCH (pick another name, or relaunch its agent in $wt with: $REX_RECOVER)"
 fi
 
 if [ "$DRY_RUN" = 1 ]; then
