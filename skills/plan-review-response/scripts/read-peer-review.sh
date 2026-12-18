@@ -9,6 +9,9 @@
 # Without --pane, every other agent pane in the current workspace/session is
 # read. Each pane's output goes to <out-dir>/<pane_id>.txt. Prints JSON: one entry
 # per pane with its agent, status, cwd, file, and whether it looks like a review.
+# A review-and-plan reviewer's short "Report: <path>" reply is checked by
+# report-handoff.sh: report_file (verified and recorded), report_candidate (verified,
+# not recorded: confirm with the user) or report_problem (rejected, and why).
 set -euo pipefail
 
 die() { echo "read-peer-review: $*" >&2; exit 1; }
@@ -19,7 +22,7 @@ while [ $# -gt 0 ]; do
     --pane) PANE="$2"; shift 2 ;;
     --lines) LINES="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
-    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -34,6 +37,8 @@ OUT_DIR="${OUT_DIR:-/tmp/plan-review-response/${WS//:/-}}"
 mkdir -p "$OUT_DIR"
 
 peers_json="$(bash "$MUX" peers)"
+# Labels identify review-and-plan reviewers (peers has none under Rex).
+labels_json="$(bash "$MUX" panes 2>/dev/null)" || labels_json='[]'
 if [ -n "$PANE" ]; then
   panes="$PANE"
 else
@@ -53,9 +58,14 @@ for p in $panes; do
   meta="$(jq -c --arg p "$p" '.[] | select(.pane_id == $p)
     | {agent, agent_status, cwd}' <<<"$peers_json")"
   [ -n "$meta" ] || meta='{}'
+  label="$(jq -r --arg p "$p" '[.[] | select(.pane_id == $p) | .label // ""][0] // ""' <<<"$labels_json")"
+  handoff="$(bash "$SCRIPT_DIR/report-handoff.sh" "$file" "$p" "$label")" ||
+    handoff='{"report_file":null,"report_candidate":null,"report_problem":"checking the Report: line failed"}'
   [ $first = 1 ] || echo ","
   first=0
   jq -nc --arg pane "$p" --arg file "$file" --argjson hits "${hits:-0}" --argjson meta "$meta" \
-    '$meta + {pane_id: $pane, file: $file, review_marker_lines: $hits, looks_like_review: ($hits >= 3)}'
+    --argjson handoff "$handoff" \
+    '$meta + $handoff + {pane_id: $pane, file: $file, review_marker_lines: $hits,
+      looks_like_review: ($hits >= 3 or ([$handoff[]] | any(. != null)))}'
 done
 echo "]"
