@@ -9,6 +9,8 @@
 # Without --pane, every other agent pane in the current workspace/session is
 # read. Each pane's output goes to <out-dir>/<pane_id>.txt. Prints JSON: one entry
 # per pane with its agent, status, cwd, file, and whether it looks like a review.
+# A review-and-plan reviewer's short "Report: <path>" reply is checked by
+# report-handoff.sh: report_file is the verified report, report_problem why not.
 set -euo pipefail
 
 die() { echo "read-peer-review: $*" >&2; exit 1; }
@@ -19,7 +21,7 @@ while [ $# -gt 0 ]; do
     --pane) PANE="$2"; shift 2 ;;
     --lines) LINES="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
-    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -53,9 +55,13 @@ for p in $panes; do
   meta="$(jq -c --arg p "$p" '.[] | select(.pane_id == $p)
     | {agent, agent_status, cwd}' <<<"$peers_json")"
   [ -n "$meta" ] || meta='{}'
+  handoff="$(bash "$SCRIPT_DIR/report-handoff.sh" "$file")" ||
+    handoff='{"report_file":null,"report_problem":"checking the Report: line failed"}'
   [ $first = 1 ] || echo ","
   first=0
   jq -nc --arg pane "$p" --arg file "$file" --argjson hits "${hits:-0}" --argjson meta "$meta" \
-    '$meta + {pane_id: $pane, file: $file, review_marker_lines: $hits, looks_like_review: ($hits >= 3)}'
+    --argjson handoff "$handoff" \
+    '$meta + $handoff + {pane_id: $pane, file: $file, review_marker_lines: $hits,
+      looks_like_review: ($hits >= 3 or $handoff.report_file != null or $handoff.report_problem != null)}'
 done
 echo "]"

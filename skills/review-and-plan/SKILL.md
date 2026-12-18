@@ -148,10 +148,11 @@ Recommendation: <approve / approve with follow-ups / request changes>
 ```
 
 At most ~10 lines, one line per finding ("No findings" when both passes are clean),
-in fresh words: no evidence, fixes or sentences copied from the report. Why: the file
-is what you read (herdr scrollback from a narrow pane is often unreadable, and Rex can
-drop it entirely), and re-printing a long report right after writing it is where
-OpenAI's usage-policy flag has hit reviewers.
+in fresh words: no evidence, fixes or sentences copied from the report. The cap wins:
+with more findings, end with "+N more in the report". Why: the file is what you read
+(herdr scrollback from a narrow pane is often unreadable, and under Rex pi's redraws,
+e.g. after compaction, can drop it), and re-printing a long report right after writing
+it is where OpenAI's usage-policy flag has hit reviewers.
 
 ## 4. Launch on the left (only when no reviewer was reused)
 
@@ -244,12 +245,12 @@ file and its marker as the primary completion signal.
   Require the final report for **both** passes and its completion marker, not an
   echoed prompt containing the marker. If idle but incomplete, inspect the reason;
   ask for the missing pass only when safe, not by repeating the original task.
-- Under Rex, `read` returns only what Rex still holds, and pi's redraws (e.g. after
-  compaction) can drop earlier scrollback, so rely on the report file there.
-- If the report file is missing, read the pane (`bash "$MUX" read <pane_id>`) for the
-  reason, then ask this reviewer once to write the full report to that path. Wait and
-  read that file.
-  Don't fabricate missing findings.
+- If the report file is missing or incomplete, read the pane (`bash "$MUX" read
+  <pane_id>`) for the reason. Only if the reviewer is `idle`/`done` with an empty
+  editor (no dialog, error to surface, or work still running), ask it once to write
+  the full report to that path and reply with the short summary. If it's still missing
+  or incomplete after a bounded wait, report the blocker: don't plan or record the run,
+  and don't fabricate missing findings.
 - Only once the report has **both** passes and its completion marker, record it so
   the next run can re-review from this head. Never record a request that didn't
   finish: find-reviewer uses the last row as the re-review baseline.

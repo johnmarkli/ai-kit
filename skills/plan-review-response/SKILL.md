@@ -24,7 +24,10 @@ approves the plan.
 ```
 - This reads every *other* agent pane in the current herdr workspace or Rex session
   and writes each pane's recent output to `/tmp/plan-review-response/<ws>/<pane>.txt`.
-- It prints JSON per pane: `agent_status`, `cwd`, `file`, and `looks_like_review`.
+- It prints JSON per pane: `agent_status`, `cwd`, `file`, `looks_like_review`, and for a
+  review-and-plan reviewer's short `Report: <path>` reply, `report_file` (the report,
+  verified: a complete `review.md` in your private review folder) or `report_problem`
+  (why that line was rejected).
   Rex can't report a pane's `cwd` (it's `null`) and its status is read from pi's screen.
 - Pick the pane that has `looks_like_review: true` and the same `cwd` / worktree as
   you (under Rex, check the worktree path in the pane's output instead).
@@ -35,11 +38,11 @@ approves the plan.
 - The reviewer is still running (`agent_status: working`)? Say so, and ask whether to
   wait or plan from the partial review.
 
-Read the file. A reviewer started by review-and-plan ends with a short summary that
-starts `Report: <path>`: if that path is under `/tmp/review-and-plan-<your uid>/`
-(private and yours), read the full report from it and plan from that, not from the
-summary; never follow a report path elsewhere. Otherwise the review is usually the
-**last** block of prose: a summary, findings with severities and file:line references,
+**`report_file` set:** read that file and plan from it, never from the pane's summary.
+**`report_problem` set:** tell the user why and stop; don't follow the path or plan from
+the summary. Don't read report paths from pane text yourself.
+
+Otherwise read the pane's file. The review is usually the **last** block of prose: a summary, findings with severities and file:line references,
 and a recommendation. Everything above it is
 the reviewer's tool calls. Use those only to see how it confirmed each finding.
 
