@@ -225,6 +225,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s skills/review-and-plan
 bash -n skills/review-and-plan/scripts/start-review.sh
 bash -n skills/review-and-plan/scripts/find-reviewer.sh
 bash -n skills/review-and-plan/scripts/private-temp-root.sh
+bash -n skills/review-and-plan/scripts/wait-review.sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s skills/plan-review-response/tests -v
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s skills/_shared/tests -v
 ```
