@@ -34,6 +34,8 @@ run_id="${LABEL#review-and-plan }"
 [[ "$LABEL" == "review-and-plan "* && "$run_id" =~ ^[A-Za-z0-9]+$ && -d "$ROOT" ]] || none
 ROOT="$(bash "$SCRIPT_DIR/../../review-and-plan/scripts/private-temp-root.sh" "$ROOT" 2>/dev/null)" || none
 RUN="$ROOT/run.$run_id"
+# find -P refuses only a symlink in the last component: check the run dir itself too.
+[ "$(find -P "$RUN" -prune -type d -user "$UID" 2>/dev/null)" = "$RUN" ] || none
 [ "$(find -P "$RUN/reviewer.json" -prune -type f -user "$UID" 2>/dev/null)" = "$RUN/reviewer.json" ] || none
 jq -e --arg p "$PANE" '.pane_id == $p' "$RUN/reviewer.json" >/dev/null 2>&1 || none
 

@@ -57,6 +57,10 @@ class ReportHandoffTests(unittest.TestCase):
         none = {"report_file": None, "report_candidate": None, "report_problem": None}
         self.assertEqual(self.check(self.report, label="shell"), none)
         self.assertEqual(self.check(self.report, pane="block:copied-label"), none)
+        # ...nor a run dir that's a symlink to metadata elsewhere.
+        self.run.rename(self.tmp / "planted-run")
+        self.run.symlink_to(self.tmp / "planted-run")
+        self.assertEqual(self.check(self.report), none)
 
     def test_rejected_paths(self):
         outside = self.tmp / "elsewhere/review.md"

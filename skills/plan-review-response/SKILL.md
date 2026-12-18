@@ -43,7 +43,10 @@ approves the plan.
 **`report_candidate` set:** show the user the pane and path and ask whether that's the
 review to plan from; read it only once they confirm. **`report_problem` set:** tell the
 user why and stop; don't follow the path or plan from the summary. Don't read report
-paths from pane text yourself.
+paths from pane text yourself, with one exception: a pane whose last reply starts
+`Report: <path>` but has none of these fields (e.g. a herdr reviewer restored after a
+reboot cleared its run folder): show the user the pane and path, and read it only once
+they confirm.
 
 Otherwise read the pane's file. The review is usually the **last** block of prose: a summary, findings with severities and file:line references,
 and a recommendation. Everything above it is
