@@ -90,6 +90,24 @@ Reference: https://www.conventionalcommits.org/en/v1.0.0/
 - `slackcli` for slack
 
 ### Linear
+- Use the `linear` CLI (already authenticated; default team GET, so pass `--team <KEY>`
+  or `--all-teams` for other teams). Check `linear <cmd> --help` for flags you don't know.
+- Never let it prompt or page: pass `--no-interactive` to `issue create`, and `--no-pager`
+  to view/list/query. Put markdown bodies in a temp file and use `--description-file` /
+  `--body-file`, not inline strings.
+- States, assignees, labels, projects, milestones and cycles take names (`-s "In Progress"`,
+  `-a self`, `--cycle active`); no ID lookups needed.
+- Common commands:
+  - `linear issue view GET-123 --no-pager --no-download` (markdown + comments; omit the ID to
+    use the issue from the current git branch; `--json` for structured data)
+  - `linear issue query --search "text" [--search-comments] [--assignee jli] [-s started] --no-pager`
+  - `linear issue create --no-interactive -t "Title" --description-file /tmp/d.md [-s ...] [-l ...] [--parent GET-1]`
+  - `linear issue update GET-123 [-s ...] [-a ...] [--add-label ...] [--description-file ...]`
+  - `linear issue comment add GET-123 --body-file /tmp/c.md` (`comment list|update` also exist)
+  - `linear issue relation add GET-123 blocks|blocked-by|related|duplicate GET-456`
+  - Also: `linear project|milestone|cycle|document|label|user|team ...`; anything else via
+    `linear api '<graphql>'`.
+- Don't delete or archive Linear issues, comments or relations unless the user asks.
 - Don't add subscribers to Linear issues (e.g. `subscriberIds` on tool calls) unless the user names who to subscribe.
 - Don't @-mention people in issue or comment bodies unless asked (mentions auto-subscribe them).
 
