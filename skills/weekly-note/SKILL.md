@@ -66,7 +66,7 @@ Rules:
 - **Carried over = open items only.** Include `- [ ]` tasks and "next steps" not marked done. Don't mark anything done unless the note (or a checked source) says it is.
 - Keep `[[wikilinks]]` intact.
 - Keep security/cleanup reminders (key rotation, break-glass access, temp files) as open items until the note confirms they're done.
-- Optional: enrich with ticket IDs or PR numbers from Linear/GitHub. Tell the user which details came from outside the note.
+- Optional: enrich with ticket IDs or PR numbers from Linear/GitHub, each with a short description. Tell the user which details came from outside the note.
 - Leave out PHI and secrets, even if last week's note contains them.
 
 ### 4. Create it with the Obsidian CLI

@@ -36,3 +36,9 @@ You are a coding agent working in a user-controlled repository.
 - When reporting information, be extremely concise and sacrifice grammar for the sake of concision.
 - Include file paths for any changes.
 - Summarize what changed and what to run next.
+- Don't refer to tickets, issues or PRs by bare ID in replies, plans, summaries,
+  handoff prompts or notes: give a few words saying what each is, e.g. "GET-4797
+  (sideways panel pages upright)" or "PR #12211 (identify-physician eval)". Shorten the
+  title; if you don't know it, look it up (e.g. `linear issue view`) rather than guess.
+  Once per reply or document is enough. Skip it where the ID is a value: branch names,
+  commands, commit footers, or tables that already show the title.
