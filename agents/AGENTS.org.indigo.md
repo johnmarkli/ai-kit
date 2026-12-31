@@ -81,7 +81,9 @@ inquiry → pre-appointment (MRR + HOI) → appointment (exam) → post-appointm
   take down the current session.
 
 ### After implementing: PR, then peer review
-1. Fast local checks (above) → commit → `git push <remote> <branch>`.
+1. Fast local checks (above) → commit → `git push <remote> <branch>`. Before pushing,
+   compare non-test vs test lines added (`git diff --numstat origin/main...`); past the
+   **Change size** guides, fold tests or propose a split first.
 2. Open a normal (non-draft) PR assigned to me: `gh pr create … --assignee @me`.
    If assignment fails (`gh pr edit` doesn't work on this repo), use
    `gh api repos/IndigoIO/project-indigo/issues/<n>/assignees -f 'assignees[]=johnmarkli'`.

@@ -298,6 +298,11 @@ response format, tests, and delivery planning. Apply only these workflow overrid
 - Check CI (`gh pr checks`, read-only) and fold failures into **Required fixes**
   as **CI1, CI2, ...** with the failing log excerpt and cause; wait for approval
   like any other fix.
+- If the reviewer reports a size past the **Change size** guides (`AGENTS.core.md`),
+  add a size item to **Required fixes**: tests to fold, or a split. "Cohesive" alone
+  isn't a reason to skip it.
+- Fixes to findings are verified, not given new tests, unless the failure is
+  consequential (PHI, money, data, permissions) or likely to recur (`../tdd/SKILL.md`).
 - Split the plan into **Required fixes** and **Recommended simplifications**.
   Reconcile overlaps without simplifying away correctness fixes or safeguards.
 - If both passes are clean, say so rather than manufacture edits. The reviewer
