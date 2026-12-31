@@ -86,9 +86,8 @@ automatically earn a permanent test.
 
 ## Budget
 
-As a rough guide, a change's tests should be **about half the size of its non-test code
-or less** (around a third is typical). This is a prompt to look, not a cap: if the test
-diff is larger, check for near-duplicate tests to merge into cases, tests that re-check
+As a rough guide, a change's tests should be **about a third the size of its non-test
+code**. This is a prompt to look, not a cap: past half, check for near-duplicate tests to merge into cases, tests that re-check
 what another covers (including at another layer), oversized fixtures, and low-risk
 rare-case checks that a one-off verification would do. Tests that earn their place stay,
 even when they outweigh a small fix.
