@@ -21,7 +21,7 @@ from datetime import date, timedelta
 
 EXCLUDE = re.compile(
     r"((^|/)\.test_durations$|\.mdx?$|\.json$|\.lock$|lock\.ya?ml$|\.snap$|\.svg$|\.csv$"
-    r"|\.txt$|\.html$|(^|/)generated/|(^|/)pydantic_models/|\.min\.|(^|/)specs/|(^|/)docs/)"
+    r"|\.txt$|\.html$|(^|/)generated/|(^|/)graphql_client/graphql_client/|(^|/)pydantic_models/|\.min\.|(^|/)specs/|(^|/)docs/)"
 )
 TEST = re.compile(
     r"((^|/)tests?/|(^|/)__tests__/|(^|/)test_[^/]*\.py$|_test\.(py|go|ts)$"
@@ -39,7 +39,7 @@ def merged_prs(repo, author, since, until):
                 r = subprocess.run(
                     ["gh", "pr", "list", "--repo", repo, "--state", "merged",
                      "--search", f"author:{author} merged:{start}..{stop}", "--limit", "1000",
-                     "--json", "number,title,createdAt,files"],
+                     "--json", "number,title,createdAt,changedFiles,files"],
                     capture_output=True, text=True, timeout=180)
                 if r.returncode == 0:
                     break
@@ -51,6 +51,13 @@ def merged_prs(repo, author, since, until):
             time.sleep(5)
         prs += json.loads(r.stdout)
         start = stop + timedelta(days=1)
+    for pr in prs:
+        if pr["changedFiles"] > len(pr["files"]):  # gh lists at most 100 files per PR
+            pages = json.loads(subprocess.run(
+                ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/pulls/{pr['number']}/files"],
+                check=True, capture_output=True, text=True, timeout=180).stdout)
+            pr["files"] = [{"path": f["filename"], "additions": f["additions"]}
+                           for page in pages for f in page]
     return prs
 
 
@@ -71,10 +78,11 @@ def report(label, rows):
         print(f"{label:<28} no PRs")
         return
     codes = [c for _, c, _ in rows]
-    over = 100 * sum(c > 400 for c in codes) / len(rows)
-    ratio = sum(t for _, _, t in rows) / max(sum(codes), 1)
+    over = {n: 100 * sum(c > n for c in codes) / len(rows) for n in (250, 400)}
+    tests = sum(t for _, _, t in rows)
+    ratio = f"{tests / sum(codes):.2f}" if sum(codes) else "n/a"
     print(f"{label:<28} PRs {len(rows):4d}  median code {statistics.median(codes):4.0f}  "
-          f">400 {over:3.0f}%  test/code {ratio:.2f}")
+          f">250 {over[250]:3.0f}%  >400 {over[400]:3.0f}%  test/code {ratio}")
 
 
 def main():
@@ -87,9 +95,14 @@ def main():
     ap.add_argument("--split", metavar="YYYY-MM-DD", help="also compare PRs created before/after")
     ap.add_argument("--list", action="store_true", help="print each PR")
     a = ap.parse_args()
+    for d in (a.since, a.until, a.split):
+        if d and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):
+            ap.error(f"dates must be YYYY-MM-DD: {d}")
     for group in a.group:
-        name, _, logins = group.partition("=")
-        rows = [(pr, *measure(pr)) for login in logins.split(",") if login
+        name, sep, logins = group.partition("=")
+        if not (name and sep and logins.strip(",")):
+            ap.error(f"--group must be NAME=login[,login...]: {group}")
+        rows = [(pr, *measure(pr)) for login in dict.fromkeys(l for l in logins.split(",") if l)
                 for pr in merged_prs(a.repo, login, a.since, a.until)]
         report(name, rows)
         if a.split:
